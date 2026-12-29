@@ -1,16 +1,21 @@
 // Dual-layer audio perception engine:
 //   Layer 1 (`readHostAnalysis`) : Zero-permission read of cached `folium.analysis`
-//                                  (Folium 2.5+) for exact BPM, beat impact & drums.
+//                                  (Folium 2.5+) for exact BPM, beat impact & drums;
+//                                  strictly distinguishes measured `accents` from
+//                                  placeholder all-1 `beats.strengths`.
 //   Layer 2 (`createAudioProbe`) : Invisible `stageLayers` audio analyser sampling
 //                                  throttled to 10 Hz (every 100 ms), aggregated by
-//                                  `songKey` across visualizer remounts, producing a
-//                                  <50B fingerprint `{ e, b, d, p, ph }` and flagging
-//                                  lyrics-vs-audio energy contradictions ("丧词炸曲").
+//                                  `songKey` across visualizer remounts, ignoring
+//                                  dead/all-zero signals (`p < 0.02`), enforcing a
+//                                  12 s minimum floor on short tracks, and notifying
+//                                  the UI on first audible sample.
 
 import { songKeyOf } from './song-context.mjs';
 
 const SAMPLE_INTERVAL_MS = 100;
 const MIN_READY_SECONDS = 45;
+const MIN_SHORT_SONG_SECONDS = 12;
+const MIN_SIGNAL_PEAK = 0.02;
 const MAX_SAMPLES_PER_SONG = 6000; // 10 min @ 10 Hz
 const MAX_CACHED_ACCUMULATORS = 4;
 
@@ -88,15 +93,25 @@ export const readHostAnalysis = async (folium, song) => {
       spanSeconds = Math.max(1, drums.times[drums.times.length - 1] - drums.times[0]);
     }
 
-    const impactArr = Array.isArray(beats?.accents?.impact) && beats.accents.impact.length > 0
-      ? beats.accents.impact
-      : (Array.isArray(beats?.strengths) && beats.strengths.length > 0 ? beats.strengths : (drums?.strengths ?? []));
-    const trackScale = Number(beats?.accents?.trackScale ?? 1) || 1;
-    const rawImpact = meanOf(impactArr);
-    const impact = clamp01(rawImpact * (beats?.accents?.impact ? trackScale : 1));
-    const p90 = clamp01(percentileOf(impactArr, 0.9) * (beats?.accents?.impact ? trackScale : 1));
-
+    // [P0-2] Folium contract fills `beats.strengths` with all `1`s when `accents` was not measured.
+    // Never treat unmeasured placeholder `strengths` as high impact!
+    const hasAccents = Array.isArray(beats?.accents?.impact) && beats.accents.impact.length > 0;
     const drumHitsPerSec = hasDrums && spanSeconds > 0 ? drums.times.length / spanSeconds : 0;
+
+    let impact;
+    let p90;
+    if (hasAccents) {
+      const trackScale = Number(beats.accents.trackScale ?? 1) || 1;
+      impact = clamp01(meanOf(beats.accents.impact) * trackScale);
+      p90 = clamp01(percentileOf(beats.accents.impact, 0.9) * trackScale);
+    } else if (hasDrums && drums.times.length >= 8 && Array.isArray(drums.strengths) && drums.strengths.length > 0) {
+      impact = clamp01(meanOf(drums.strengths));
+      p90 = clamp01(percentileOf(drums.strengths, 0.9));
+    } else {
+      impact = 0.45;
+      p90 = 0.5;
+    }
+
     const lowShare = Array.isArray(beats?.accents?.low) && beats.accents.low.length > 0
       ? meanOf(beats.accents.low)
       : 0.45;
@@ -108,11 +123,18 @@ export const readHostAnalysis = async (folium, song) => {
       : clamp01(hasDrums ? Math.min(1, drumHitsPerSec / 2) : 0.5);
 
     let ph = 'm';
-    if ((bpm >= 122 && impact >= 0.52) || impact >= 0.68 || (drumHitsPerSec >= 1.8 && impact >= 0.5)) {
+    if (hasAccents) {
+      if ((bpm >= 122 && impact >= 0.52) || impact >= 0.68 || (drumHitsPerSec >= 1.8 && impact >= 0.5)) {
+        ph = 'd';
+      } else if ((bpm > 0 && bpm <= 82 && impact <= 0.35 && drumHitsPerSec <= 0.4) || (impact <= 0.25 && drumHitsPerSec <= 0.25)) {
+        ph = 's';
+      }
+    } else if ((bpm >= 126 && drumHitsPerSec >= 1.5) || (drumHitsPerSec >= 2.2 && impact >= 0.55)) {
       ph = 'd';
-    } else if ((bpm > 0 && bpm <= 82 && impact <= 0.35 && drumHitsPerSec <= 0.4) || (impact <= 0.25 && drumHitsPerSec <= 0.25)) {
+    } else if (bpm > 0 && bpm <= 82 && (!hasDrums || drumHitsPerSec <= 0.35)) {
       ph = 's';
     }
+
     const paceHint = ph === 'd' ? 'dynamic' : (ph === 's' ? 'static' : 'medium');
     const out = {
       source: 'host-analysis',
@@ -141,7 +163,7 @@ export const detectContradiction = (briefOrPace, audioFp) => {
   return false;
 };
 
-export const createAudioProbe = ({ enabled = () => true, onFingerprintReady = null } = {}) => {
+export const createAudioProbe = ({ enabled = () => true, onFingerprintReady = null, onCollectingStart = null } = {}) => {
   const accumulators = new Map(); // songKey -> stats
   let activeKey = null;
 
@@ -155,6 +177,8 @@ export const createAudioProbe = ({ enabled = () => true, onFingerprintReady = nu
         key,
         lastSampleTs: null,
         samples: 0,
+        audibleSamples: 0,
+        notifiedCollecting: false,
         duration: Number(duration) || 0,
         powerSum: 0,
         bassSum: 0,
@@ -174,16 +198,20 @@ export const createAudioProbe = ({ enabled = () => true, onFingerprintReady = nu
   const isReady = (acc) => {
     if (!acc) return false;
     const sampledSeconds = acc.samples * (SAMPLE_INTERVAL_MS / 1000);
-    if (sampledSeconds >= MIN_READY_SECONDS) return true;
-    if (acc.duration > 0 && sampledSeconds >= acc.duration * 0.5) return true;
-    return false;
+    const threshold = acc.duration > 0
+      ? Math.max(MIN_SHORT_SONG_SECONDS, Math.min(MIN_READY_SECONDS, acc.duration * 0.5))
+      : MIN_READY_SECONDS;
+    return sampledSeconds >= threshold;
   };
 
   const buildFingerprint = (acc) => {
     if (!acc || acc.samples === 0) return null;
+    const pRaw = percentileOf(acc.powers, 0.9);
+    // [P1-4] Reject silent / unanalysed external Stage sources whose readings stay near 0.
+    if (pRaw < MIN_SIGNAL_PEAK) return null;
     const e = round2(acc.powerSum / acc.samples);
     const b = round2(acc.bassSum / acc.samples);
-    const p = round2(percentileOf(acc.powers, 0.9));
+    const p = round2(pRaw);
     const dynRaw = acc.chorusCount >= 5 && acc.verseCount >= 5
       ? Math.max(0, acc.chorusSum / acc.chorusCount - acc.verseSum / acc.verseCount)
       : Math.max(0, p - e);
@@ -249,6 +277,14 @@ export const createAudioProbe = ({ enabled = () => true, onFingerprintReady = nu
     acc.bassSum += bassDrive;
     acc.powers.push(power);
 
+    if (power >= MIN_SIGNAL_PEAK || bassDrive >= MIN_SIGNAL_PEAK) {
+      acc.audibleSamples += 1;
+      if (!acc.notifiedCollecting) {
+        acc.notifiedCollecting = true;
+        onCollectingStart?.(key);
+      }
+    }
+
     const lineIdx = typeof ctx.getLineIndex === 'function' ? ctx.getLineIndex() : -1;
     if (lineIdx >= 0 && Array.isArray(ctx.lines) && ctx.lines[lineIdx]) {
       if (ctx.lines[lineIdx].isChorus) {
@@ -273,7 +309,7 @@ export const createAudioProbe = ({ enabled = () => true, onFingerprintReady = nu
     if (key) {
       activeKey = key;
       const acc = ensureAccumulator(key, typeof ctx?.getDuration === 'function' ? ctx.getDuration() : 0);
-      acc.lastSampleTs = null; // allow immediate first sample on new mount clock
+      acc.lastSampleTs = null;
     }
     const stopFrame = ctx?.onFrame?.((ts) => onFrame(ctx, ts));
     return () => {
@@ -285,11 +321,12 @@ export const createAudioProbe = ({ enabled = () => true, onFingerprintReady = nu
     const acc = songKey ? accumulators.get(songKey) : null;
     if (!acc) return { collecting: false, sampledSeconds: 0, ready: false, fingerprint: null };
     const sampledSeconds = Math.round(acc.samples * (SAMPLE_INTERVAL_MS / 1000) * 10) / 10;
+    const fp = acc.flushed ?? (isReady(acc) ? buildFingerprint(acc) : null);
     return {
-      collecting: enabled() && !acc.flushed && acc.samples > 0,
+      collecting: enabled() && !acc.flushed && acc.audibleSamples > 0,
       sampledSeconds,
-      ready: Boolean(acc.flushed) || isReady(acc),
-      fingerprint: acc.flushed ?? (isReady(acc) ? buildFingerprint(acc) : null),
+      ready: Boolean(fp),
+      fingerprint: fp,
     };
   };
 

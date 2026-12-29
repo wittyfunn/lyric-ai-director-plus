@@ -267,6 +267,8 @@ const folium = {
   secrets: { get: async (k) => secrets.get(k) ?? null, has: async (k) => secrets.has(k), set: async () => {}, subscribe: () => () => {} },
   net: {
     fetch: async (url, init) => {
+      if ('signal' in (init ?? {})) throw new TypeError('invalid-arguments: signal is not allowed in FoliumFetchInit');
+      structuredClone(init); // [P0-1] Electron IPC structured clone guard
       if (url.endsWith('/models')) {
         const data = { data: [{ id: 'deepseek-chat' }] };
         return { ok: true, status: 200, statusText: 'OK', headers: {}, text: () => JSON.stringify(data), json: () => data };
@@ -404,15 +406,15 @@ check('连播 3 首同风格熟歌：0 费用自动滑向备选模式（nebbia -
   `nebbia -> ${modeAfterSong2} -> ${modeAfterSong3}`);
 check('面板大白话徽章：防撞切换显示“防撞车，临时换了个同风格”', panelAfterSong2.includes('防撞车，临时换了个同风格'));
 
-// 3. Single-song lock & unlock
-await registered.commands.find((c) => c.id === 'lock').run(); // lock song3 (primary is 'miro')
-storage.set('recentModes', JSON.stringify(['miro'])); // force collision with 'miro'
+// 3. Single-song WYSIWYL lock & unlock ([P2-2]: locking during anti-repeat swap locks currently displayed的花笺!)
+await registered.commands.find((c) => c.id === 'lock').run(); // lock song3 while displaying 'mod:huajian:stage'
+storage.set('recentModes', JSON.stringify(['mod:huajian:stage'])); // force collision with 'mod:huajian:stage'
 state.visualizerMode = 'classic';
 startSong(song3);
-await waitFor(() => state.visualizerMode === 'miro');
+await waitFor(() => state.visualizerMode === 'mod:huajian:stage');
 await sleep(50);
-check('单曲锁定：锁定后即使与上一首撞车也严格使用首选模式，面板显示“📌 已锁定”',
-  state.visualizerMode === 'miro' && document.getElementById('panel').textContent.includes('📌 已锁定'));
+check('单曲所见即所锁：防撞临时替补态下点锁定即锁定当前画面的花笺，撞车也不换并显示“📌 已锁定”',
+  state.visualizerMode === 'mod:huajian:stage' && document.getElementById('panel').textContent.includes('📌 已锁定'));
 await registered.commands.find((c) => c.id === 'lock').run(); // unlock song3
 
 // 4. Hard guardrails: high-energy dynamic song blocks static pool; melancholic song blocks upbeat pool
@@ -462,7 +464,12 @@ registered.stageLayers[0].mount({ style: {} }, {
   audio: { getPower: () => 0.82, getBands: () => ({ bass: 0.78, lowMid: 0.7, mid: 0.5, vocal: 0.5, treble: 0.4 }) },
   onFrame: (cb) => { stageFrameCb = cb; return () => {}; },
 });
-for (let t = 0; t <= 46000; t += 100) stageFrameCb(t);
+for (let t = 0; t <= 46000; t += 100) {
+  stageFrameCb(t);
+  if (t === 0) {
+    check('首帧有效音频采样：面板徽章即时刷新为“听歌感知中”', document.getElementById('panel').textContent.includes('听歌感知中'));
+  }
+}
 await waitFor(() => JSON.parse(storage.get('song:netease:5') ?? '{}').recal === 1, 1500);
 check('听后自动标记校准：实测高能音频与静态简报矛盾时不打断当前播放，落盘指纹并标记 recal=1',
   state.visualizerMode === 'nebbia' && JSON.parse(storage.get('song:netease:5')).a?.ph === 'd');

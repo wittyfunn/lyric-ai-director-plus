@@ -1067,6 +1067,8 @@ test('Task 7: director timeout fallback, 3-state anti-repeat routing, rapid choo
     secrets: { get: async () => 'sk-test-key' },
     net: {
       fetch: async (_url, init) => {
+        if ('signal' in (init ?? {})) throw new TypeError('invalid-arguments: signal is not allowed in FoliumFetchInit');
+        structuredClone(init); // [P0-1] Electron IPC structured clone sentinel
         const body = JSON.parse(init.body);
         const sys = body.messages[0].content;
         let payload;
@@ -1160,26 +1162,33 @@ test('Task 7: director timeout fallback, 3-state anti-repeat routing, rapid choo
   assert.equal(hostState.tunings.nebbia.fogDensity, 1.7, 'altParams applied on anti-repeat slide');
   assert.equal(director.getState().current.phase, 'anti-repeat');
 
-  // Now lock song 2 (locked: true -> keeps preferred 'miro' even when colliding!)
+  // Now lock song 2 while anti-repeat is showing 'nebbia' -> [P2-2] WYSIWYL: locks 'nebbia' on screen!
   await director.toggleLockCurrent();
   assert.equal((await store.getSong('netease:2')).locked, true);
-  await store.pushRecentMode('miro'); // force collision on miro
+  assert.equal((await store.getSong('netease:2')).u?.mode, 'nebbia', 'WYSIWYL locks currently displayed anti-repeat mode');
+  await store.pushRecentMode('nebbia'); // force collision on nebbia
   hostState.mode = 'classic';
   await director.onSongChanged(playState.song);
   await new Promise((r) => setTimeout(r, 40));
-  assert.equal(hostState.mode, 'miro', 'locked song keeps preferred mode even on collision');
+  assert.equal(hostState.mode, 'nebbia', 'locked song keeps WYSIWYL mode even on collision');
   assert.equal(director.getState().current.phase, 'locked');
 
-  // 4) Independent dimension yielding: user manually changes animationIntensity -> blocks intensity write only, NOT mode/params!
+  // 4) Independent dimension yielding & [P1-1] grace period protection:
+  //    Within userChangeGraceMs (20ms), host theme switch emitting origin='user' is ignored;
+  //    After userChangeGraceMs (30ms), user changing animationIntensity yields intensity only, NOT mode/params!
   playState.song = { id: '3', source: 'netease', title: '新歌三号', artist: '歌手C', ref: 's3' };
   llmHandler = async () => {
-    await new Promise((r) => setTimeout(r, 40));
+    await new Promise((r) => setTimeout(r, 60));
     return { mode: 'machi', altMode: 'partita', params: { cameraIntensity: 1.4 }, animationIntensity: 'chaotic', reason: '微缩夜景', confidence: 0.9 };
   };
   const song3Promise = director.onSongChanged(playState.song);
-  await new Promise((r) => setTimeout(r, 10));
+  await new Promise((r) => setTimeout(r, 5)); // 5ms < 20ms grace -> must be ignored!
+  director.onAnimationIntensityChanged('normal', { kind: 'user', modId: null });
+  assert.equal(director.getState().current.userOverrodeIntensity, false, 'host theme bounce within grace period must be ignored');
+  await new Promise((r) => setTimeout(r, 25)); // 30ms > 20ms grace -> real user override!
   hostState.intensity = 'calm';
   director.onAnimationIntensityChanged('calm', { kind: 'user', modId: null });
+  assert.equal(director.getState().current.userOverrodeIntensity, true);
   await song3Promise;
   await new Promise((r) => setTimeout(r, 80));
   assert.equal(hostState.mode, 'machi', 'mode still applied despite user overriding animationIntensity');
@@ -1445,6 +1454,8 @@ const fakeServer = ({ rejects = [], requireCompletionTokens = false, thinks = fa
   const seen = [];
   const reply = (status, data) => ({ ok: status < 300, status, statusText: '', text: () => JSON.stringify(data), json: () => data });
   const fetch = async (url, init) => {
+    if ('signal' in (init ?? {})) throw new TypeError('invalid-arguments: signal is not allowed in FoliumFetchInit');
+    structuredClone(init); // [P0-1] Electron IPC structured clone sentinel
     if (url.endsWith('/models')) return reply(200, { data: models.map((id) => ({ id })) });
     const body = JSON.parse(init.body);
     seen.push({ url, body, auth: init.headers.Authorization });
@@ -1498,6 +1509,351 @@ test('evaluation set: valid labels, every animated mode covered', async () => {
   }
   const missing = V1_BUILTIN_MODES.filter((mode) => mode !== 'still' && !covered.has(mode));
   assert.deepEqual(missing, []);
+});
+
+test('Blind Review Regression Suite: P0-1/P0-2, P1-1..P1-7, P2-1..P2-4 and mod.json metadata', async () => {
+  // [Manifest] repository & bugs fields present alongside 7 permissions & secrets
+  const manifest = JSON.parse(fs.readFileSync(new URL('../lyric-ai-director-plus/mod.json', import.meta.url), 'utf8'));
+  assert.equal(manifest.repository, 'https://github.com/wittyfunn/lyric-ai-director-plus');
+  assert.equal(manifest.bugs, 'https://github.com/wittyfunn/lyric-ai-director-plus/issues');
+  assert.deepEqual(manifest.secrets, ['apiKey']);
+
+  // [P0-1] chatJson with AbortSignal never leaks AbortSignal into folium.net.fetch init (structuredClone passes)
+  const cloneCheckedServer = fakeServer({});
+  const sigCtrl = new AbortController();
+  const cloneOk = await chatJson({
+    fetch: cloneCheckedServer.fetch,
+    baseUrl: 'https://api.openai.com/v1',
+    apiKey: 'sk-1',
+    model: 'm-1',
+    temperature: 0.2,
+    system: 's',
+    user: 'u',
+    signal: sigCtrl.signal,
+  });
+  assert.deepEqual(cloneOk.json, { ok: true });
+
+  // [P0-2] readHostAnalysis without `accents` must NOT treat placeholder all-1 `beats.strengths` as high impact 'd'
+  const slow60BpmTimes = Array.from({ length: 30 }, (_, i) => i * 1.0); // 60 BPM ballad, no accents, no drums
+  const slowAnalysis = await readHostAnalysis({
+    analysis: {
+      getBeats: async () => ({
+        key: 'slow-1',
+        times: slow60BpmTimes,
+        strengths: slow60BpmTimes.map(() => 1), // Folium contract: all 1s when accents not measured
+        kinds: slow60BpmTimes.map((_, i) => (i % 4 === 0 ? 1 : 0)),
+        downbeats: slow60BpmTimes.filter((_, i) => i % 4 === 0),
+      }),
+      getDrums: async () => null,
+    },
+  }, { id: 'slow', source: 'netease', title: '慢歌', artist: 'A', ref: 'r' });
+  assert.ok(slowAnalysis);
+  assert.notEqual(slowAnalysis.ph, 'd', '60 BPM ballad without accents must never be misclassified as dynamic');
+  assert.ok(slowAnalysis.e <= 0.5, `expected conservative impact <= 0.5, got ${slowAnalysis.e}`);
+
+  // [P1-4] & [P2-4] Audio probe ignores all-zero dead signal (p < 0.02), enforces >=12s floor on short duration, and fires onCollectingStart once
+  let collectingStarts = 0;
+  let silentFlushes = 0;
+  const silentProbe = createAudioProbe({
+    enabled: () => true,
+    onCollectingStart: () => { collectingStarts += 1; },
+    onFingerprintReady: () => { silentFlushes += 1; },
+  });
+  const silentSong = { id: 'sil', source: 'netease', title: '静音外部源', artist: 'X' };
+  for (let t = 0; t <= 50000; t += 100) {
+    silentProbe.onFrame({
+      song: silentSong,
+      lines: [],
+      isPreview: false,
+      staticMode: false,
+      isPaused: () => false,
+      getDuration: () => 4, // short glitchy duration (<12s floor)
+      getLineIndex: () => -1,
+      audio: { getPower: () => 0, getBands: () => ({ bass: 0, lowMid: 0, mid: 0, vocal: 0, treble: 0 }) },
+    }, t);
+  }
+  assert.equal(silentFlushes, 0, 'all-zero dead signal must never flush ph=s fingerprint');
+  assert.equal(collectingStarts, 0, 'dead silent signal must not trigger collecting badge');
+
+  // Feed audible frames on short 16s song: <12s not ready, >=12s ready, onCollectingStart fires exactly once on first audible frame
+  const shortSong = { id: 'sh', source: 'netease', title: '短曲', artist: 'Y' };
+  for (let t = 0; t < 8000; t += 100) {
+    silentProbe.onFrame({
+      song: shortSong, lines: [], isPreview: false, staticMode: false, isPaused: () => false,
+      getDuration: () => 10, // 50% is 5s, but 12s minimum floor must block flush at 8s!
+      getLineIndex: () => -1,
+      audio: { getPower: () => 0.4, getBands: () => ({ bass: 0.35, lowMid: 0.3 }) },
+    }, t);
+  }
+  assert.equal(collectingStarts, 1, 'onCollectingStart fires once on first audible frame');
+  assert.equal(silentFlushes, 0, '12s floor prevents premature flush at 8s even when duration=10s');
+  for (let t = 8000; t <= 12500; t += 100) {
+    silentProbe.onFrame({
+      song: shortSong, lines: [], isPreview: false, staticMode: false, isPaused: () => false,
+      getDuration: () => 10,
+      getLineIndex: () => -1,
+      audio: { getPower: () => 0.4, getBands: () => ({ bass: 0.35, lowMid: 0.3 }) },
+    }, t);
+  }
+  assert.equal(silentFlushes, 1, 'flushes after reaching 12s floor');
+
+  // [P1-6] Store serializes concurrent putSong calls (no lost fields) and registers every new song:* in index (no orphans)
+  const rawMap = new Map();
+  const slowStore = createStore({
+    get: async (k) => {
+      await new Promise((r) => setTimeout(r, 5));
+      return rawMap.has(k) ? JSON.parse(rawMap.get(k)) : undefined;
+    },
+    set: async (k, v) => {
+      await new Promise((r) => setTimeout(r, 5));
+      rawMap.set(k, JSON.stringify(v));
+    },
+    delete: async (k) => { rawMap.delete(k); },
+  });
+  await Promise.all([
+    slowStore.saveBrief('netease:race1', { summary: '并发简报', tags: ['流行'], confidence: 0.8 }),
+    slowStore.saveDecision('netease:race1', { mode: 'machi', params: {}, reason: '并发决策', confidence: 0.85 }),
+    slowStore.saveAudio('netease:race1', { e: 0.5, b: 0.4, d: 0.2, p: 0.7, ph: 'm' }),
+    slowStore.setLocked('netease:race1', true),
+  ]);
+  const raced = await slowStore.getSong('netease:race1');
+  assert.ok(raced.b && raced.d && raced.a && raced.locked === true, `concurrent writes lost fields: ${JSON.stringify(raced)}`);
+  await slowStore.saveAudio('netease:new-audio-only', { e: 0.6, b: 0.5, d: 0.2, p: 0.8, ph: 'd' });
+  assert.ok((await slowStore.keys()).includes('netease:new-audio-only'), 'any created song:* must enter index to avoid permanent orphans');
+
+  // [P2-3] pickAndReadLegacyFile rejects > 10 MB files and non-200 responses
+  const hugePick = await pickAndReadLegacyFile({
+    ui: { pickFile: async () => ({ url: 'folia-mod://huge.bin', name: 'huge.bin', size: 15 * 1024 * 1024 }) },
+  });
+  assert.equal(hugePick.ok, false);
+  assert.match(hugePick.reason, /10 MB/);
+  const origGlobalFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({ ok: false, status: 404, text: async () => 'Not Found' });
+  try {
+    const badHttp = await pickAndReadLegacyFile({
+      ui: { pickFile: async () => ({ url: 'folia-mod://missing.json', name: 'missing.json', size: 120 }) },
+    });
+    assert.equal(badHttp.ok, false);
+  } finally {
+    globalThis.fetch = origGlobalFetch;
+  }
+
+  // [P1-2] Startup `visualizer-unavailable-in-main-context` deferral + toast safety + [P2-1] restore rate-limit retry & 1.1.0 parts compat
+  let startupReady = false;
+  let rateLimitOnce = true;
+  const hostSt = {
+    mode: 'still', // make still index 0 to test [P1-3] never picks still!
+    intensity: 'normal', // temporary pre-theme default; real user theme is 'chaotic'!
+    fx: { 'nebbia.drizzleRide': { id: 'nebbia.drizzleRide', mode: 'nebbia', on: false, strength: 1, parts: { rain: 0.9, bus: 0.7 } } },
+  };
+  const themeHandlers = [];
+  const startupModes = [
+    { id: 'still', label: '静止', kind: 'builtin', tuning: {}, beatEffects: [] },
+    { id: 'hanabi', label: '花火', kind: 'builtin', tuning: {}, beatEffects: [] },
+    { id: 'machi', label: '町景', kind: 'builtin', tuning: {}, beatEffects: [] },
+    { id: 'nebbia', label: '雾笺', kind: 'builtin', tuning: {}, beatEffects: [{ id: 'nebbia.drizzleRide', mode: 'nebbia', label: '疏雨轻车', source: 'stems', parts: [{ key: 'rain', label: '雨' }, { key: 'bus', label: '车' }] }] },
+    { id: 'miro', label: '米偌', kind: 'builtin', tuning: {}, beatEffects: [] },
+  ];
+  const lastBeatPatches = [];
+  const startupFolium = {
+    modId: 'lyric-ai-director-plus',
+    host: { folium: { major: 2, minor: 1 } },
+    log: { info() {}, warn() {}, error() {} },
+    events: { on: (type, fn) => { if (type === 'theme.changed') themeHandlers.push(fn); return () => {}; } },
+    ui: { toast: () => { throw new Error('ui-not-ready-during-startup'); } },
+    playback: {
+      getState: () => ({ song: { id: 'boot1', source: 'netease', title: '启动曲', artist: 'S' }, position: 0, duration: 180, state: 'paused' }),
+      getLoopMode: () => 'off',
+      getQueue: () => ({ items: [], length: 0, currentIndex: -1, kind: 'queue', version: 'v' }),
+    },
+    lyrics: { getLines: () => [], isPureMusicText: () => false },
+    secrets: { get: async () => 'sk-1' },
+    net: { fetch: cloneCheckedServer.fetch },
+    visualizer: {
+      listModes: () => startupModes,
+      getMode: () => hostSt.mode,
+      setMode: (m) => {
+        if (rateLimitOnce && m === 'still') { rateLimitOnce = false; return { ok: false, reason: 'rate-limited' }; }
+        hostSt.mode = m;
+        return { ok: true, mode: m };
+      },
+      getTuning: () => ({}),
+      setTuning: () => ({ ok: true, tuning: {}, ignored: [] }),
+      getBeatEffects: () => ({ smartBeat: 'on', effects: Object.values(hostSt.fx) }),
+      setBeatEffects: (patch) => {
+        lastBeatPatches.push(patch);
+        for (const [id, p] of Object.entries(patch)) {
+          if (p.on !== undefined) hostSt.fx[id].on = p.on;
+          if (p.parts) hostSt.fx[id].parts = { ...hostSt.fx[id].parts, ...p.parts };
+        }
+        return { ok: true, state: { smartBeat: 'on', effects: Object.values(hostSt.fx) }, ignored: [] };
+      },
+      getAnimationIntensity: () => hostSt.intensity,
+      setAnimationIntensity: (v) => {
+        if (!startupReady) throw new Error('visualizer-unavailable-in-main-context');
+        hostSt.intensity = v;
+        return { ok: true, intensity: v };
+      },
+    },
+  };
+  const bootMap = new Map();
+  const bootStore = createStore({
+    get: async (k) => (bootMap.has(k) ? JSON.parse(bootMap.get(k)) : undefined),
+    set: async (k, v) => { bootMap.set(k, JSON.stringify(v)); },
+    delete: async (k) => { bootMap.delete(k); },
+  });
+  await bootStore.saveDecision('netease:boot1', { mode: 'nebbia', params: {}, intensity: 'calm', reason: '记住的静歌', confidence: 0.9 });
+  const bootHost = createHostAdapter(startupFolium);
+  const bootDir = createDirector({
+    folium: startupFolium,
+    host: bootHost,
+    store: bootStore,
+    settings: () => ({
+      provider: 'openai', baseUrl: '', model: 'm-1', thinking: 'none', temperature: 0.2,
+      autoDecide: true, applyParams: true, beatFx: true, adjustIntensity: true,
+      audioProbe: true, describeMods: false, learnTaste: true, remember: true, prefetch: false, economy: false,
+      userHint: '', currency: '¥', priceIn: 0, priceOut: 0,
+    }),
+  });
+  await bootDir.start();
+  assert.equal(hostSt.mode, 'nebbia');
+  assert.equal((await bootStore.getSnapshot())?.intensity, undefined, 'must not snapshot fake pre-theme intensity during cold start');
+
+  // Now real theme arrives with user's true original intensity 'chaotic'!
+  startupReady = true;
+  hostSt.intensity = 'chaotic';
+  bootDir.onThemeChanged({ name: '真实主题', animationIntensity: 'chaotic' });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal((await bootStore.getSnapshot())?.intensity, 'chaotic', 'true user theme intensity captured before applying deferred intensity');
+  assert.equal(hostSt.intensity, 'calm', 'deferred animationIntensity applied on first theme.changed');
+
+  // [P1-5] Same-song decideNow() must NOT self-collide with its own mode!
+  await bootDir.decideNow();
+  assert.equal(hostSt.mode, 'nebbia', 'decideNow() on current song must not self-collide against itself');
+
+  // [P1-5] Multiple swaps within one song occupy ONLY 1 slot at recentModes[0], preserving prior songs' slots!
+  await bootStore.setRecentModes(['miro', 'hanabi']);
+  startupFolium.playback.getState = () => ({ song: { id: 'slot1', source: 'netease', title: '单槽测试', artist: 'S' }, position: 0, duration: 180, state: 'paused' });
+  await bootStore.saveDecision('netease:slot1', { mode: 'nebbia', params: {}, reason: 'ok', confidence: 0.8 });
+  await bootDir.onSongChanged({ id: 'slot1', source: 'netease', title: '单槽测试', artist: 'S' });
+  await bootDir.chooseMode('machi');
+  await bootDir.chooseMode('still');
+  await bootDir.chooseMode('nebbia');
+  assert.deepEqual(await bootStore.getRecentModes(), ['nebbia', 'miro', 'hanabi'], 'multiple swaps in 1 song must not evict prior songs from recentModes');
+
+  // [P1-6] Instrumental song playing >45s must NOT leave an orphan song:* key in storage
+  startupFolium.playback.getState = () => ({ song: { id: 'inst99', source: 'netease', title: '纯音乐无词', artist: 'S' }, position: 0, duration: 100, state: 'playing' });
+  await bootDir.onSongChanged({ id: 'inst99', source: 'netease', title: '纯音乐无词', artist: 'S' });
+  for (let t = 0; t <= 46000; t += 100) {
+    bootDir.audioProbe.onFrame({
+      song: { id: 'inst99', source: 'netease', title: '纯音乐无词', artist: 'S' },
+      lines: [], isPreview: false, staticMode: false, isPaused: () => false, getDuration: () => 100, getLineIndex: () => -1,
+      audio: { getPower: () => 0.5, getBands: () => ({ bass: 0.4, lowMid: 0.4 }) },
+    }, t);
+  }
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(await bootStore.getSong('netease:inst99'), null, 'instrumental song must not create orphan audio-only song:* record');
+
+  // [P1-3] Brief-less song colliding with recent mode must skip 'still' (liveModes[0]) and pick medium/neutral 'machi' (not dynamic/upbeat 'hanabi')!
+  await bootStore.setRecentModes(['nebbia']);
+  await bootStore.saveDecision('netease:nobrief', { mode: 'nebbia', params: {}, reason: '初代无简报导入', confidence: 0.8 });
+  startupFolium.playback.getState = () => ({ song: { id: 'nobrief', source: 'netease', title: '无简报老歌', artist: 'S' }, position: 0, duration: 180, state: 'paused' });
+  await bootDir.onSongChanged({ id: 'nobrief', source: 'netease', title: '无简报老歌', artist: 'S' });
+  assert.equal(hostSt.mode, 'machi', `brief-less fallback must skip still & upbeat hanabi and pick medium/neutral machi, got ${hostSt.mode}`);
+
+  // [P1-3] Song WITH dynamic brief whose legacy altMode is static 'miro' must reject 'miro' via hard guardrail!
+  await bootStore.saveBrief('netease:dynlegacy', { summary: '高能摇滚', pace: 'dynamic', valence: 'neutral', tags: ['摇滚', '激昂'], energy: { overall: 0.9 }, visual: { motion: 0.9 } });
+  await bootStore.saveDecision('netease:dynlegacy', { mode: 'machi', altMode: 'miro', params: {}, reason: '旧记忆', confidence: 0.8 });
+  startupFolium.playback.getState = () => ({ song: { id: 'dynlegacy', source: 'netease', title: '高能旧备选', artist: 'S' }, position: 0, duration: 180, state: 'paused' });
+  await bootDir.onSongChanged({ id: 'dynlegacy', source: 'netease', title: '高能旧备选', artist: 'S' });
+  assert.notEqual(hostSt.mode, 'miro', 'static altMode must be blocked by dynamic song hard guardrail');
+  assert.notEqual(hostSt.mode, 'still');
+
+  // [P1-4] Medium brief that picked static mode 'nebbia' + calm intensity, followed by 'd' audio -> MUST flag recal=1!
+  await bootStore.saveBrief('netease:medtrap', { summary: '看似中速流行', pace: 'medium', valence: 'melancholic', tags: ['流行', '伤感'], energy: { overall: 0.45 } });
+  await bootStore.saveDecision('netease:medtrap', { mode: 'nebbia', intensity: 'calm', params: {}, reason: '误选静态', confidence: 0.75 });
+  startupFolium.playback.getState = () => ({ song: { id: 'medtrap', source: 'netease', title: '中速丧词炸曲', artist: 'S' }, position: 0, duration: 100, state: 'playing' });
+  await bootDir.onSongChanged({ id: 'medtrap', source: 'netease', title: '中速丧词炸曲', artist: 'S' });
+  for (let t = 0; t <= 46000; t += 100) {
+    bootDir.audioProbe.onFrame({
+      song: { id: 'medtrap', source: 'netease', title: '中速丧词炸曲', artist: 'S' },
+      lines: [], isPreview: false, staticMode: false, isPaused: () => false, getDuration: () => 100, getLineIndex: () => -1,
+      audio: { getPower: () => 0.82, getBands: () => ({ bass: 0.78, lowMid: 0.7 }) },
+    }, t);
+  }
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal((await bootStore.getSong('netease:medtrap'))?.recal, 1, 'medium brief with static mode + dynamic audio must flag recal=1');
+
+  // [P2-1] Restore retries on rate-limited and handles 1.1.0 { on, strength } snapshot on parts effect by restoring `on` only
+  const snapBeforeRestore = await bootStore.getSnapshot();
+  await bootStore.saveSnapshot({
+    ...snapBeforeRestore,
+    mode: 'still',
+    effects: { 'nebbia.drizzleRide': { on: true, strength: 1.5 } }, // 1.1.0 legacy shape without parts
+  });
+  lastBeatPatches.length = 0;
+  await bootDir.restoreSnapshot();
+  assert.equal(hostSt.mode, 'still', 'restore retried after rate-limited refusal and succeeded');
+  assert.equal(hostSt.fx['nebbia.drizzleRide'].on, true);
+  assert.equal('strength' in (lastBeatPatches[0]?.['nebbia.drizzleRide'] ?? {}), false, '1.1.0 legacy fx restore on parts effect must omit strength');
+  assert.equal(await bootStore.getSnapshot(), null, 'snapshot cleared after successful restore');
+  bootDir.stop();
+
+  // [P1-7] ShadowRoot activeElement protection & deferred casting room refresh on focusout
+  const { doc: sDoc, root: shadowContainer } = createMiniDom();
+  const shadowRoot = { activeElement: null };
+  shadowContainer.getRootNode = () => shadowRoot;
+  sDoc.activeElement = { tagName: 'FOLIUM-PANEL-HOST' }; // outer document points to shadow host, NOT inner input!
+
+  let pState = {
+    current: null, next: null, totals: { calls: 0, input: 0, output: 0, cached: 0, cost: 0 },
+    describingMods: false, beat: 'off', intensity: 'normal', intensitySupported: true,
+    casting: { strategy: 'balanced', prefs: {} },
+    modes: [{ id: 'mod:x:1', label: '模组X', kind: 'mod', source: 'unknown', baseSource: 'unknown', status: 'normal', note: '' }],
+  };
+  const pSubs = new Set();
+  const pDir = {
+    getState: () => pState,
+    onRender: (fn) => { pSubs.add(fn); return () => pSubs.delete(fn); },
+    getTaste: () => ({ items: [], summary: '' }),
+    decideNow: async () => 'ok', restoreSnapshot: async () => 'ok', testConnection: async () => ({}),
+    toggleLockCurrent: async () => 'ok', feedback: async () => 'ok', chooseMode: async () => 'ok',
+    setCastingStrategy: async () => 'ok', setCastingPref: async () => 'ok', redescribeMods: async () => 'ok',
+    importLegacyData: async () => 'ok', clearTaste: async () => 'ok',
+  };
+  const disposeShadowPanel = mountPanel(shadowContainer, { locale: 'zh-CN', onDispose: () => {} }, pDir);
+  // Click '备注' button to open note input inside ShadowRoot
+  const findNodes = (node, pred, acc = []) => {
+    if (pred(node)) acc.push(node);
+    for (const c of node.children ?? []) findNodes(c, pred, acc);
+    return acc;
+  };
+  const noteBtn = findNodes(shadowContainer, (n) => n.tagName === 'BUTTON' && n.textContent === '备注')[0];
+  noteBtn.dispatchEvent({ type: 'click' });
+  const noteInput = findNodes(shadowContainer, (n) => n.tagName === 'INPUT')[0];
+  assert.ok(noteInput, 'note input opened');
+  noteInput.value = '正在输入的一半备注';
+  shadowRoot.activeElement = noteInput; // focus is inside ShadowRoot!
+
+  // Background describeMods finishes and updates mode source to 'ai'
+  pState = structuredClone(pState);
+  pState.modes[0].source = 'ai';
+  pState.modes[0].baseSource = 'ai';
+  pSubs.forEach((fn) => fn());
+
+  const currentInputAfterBg = findNodes(shadowContainer, (n) => n.tagName === 'INPUT')[0];
+  assert.equal(currentInputAfterBg, noteInput, 'ShadowRoot focused input must NOT be destroyed during background update');
+  assert.equal(currentInputAfterBg.value, '正在输入的一半备注');
+  assert.match(shadowContainer.textContent, /待认识/, 'casting list deferred while focused');
+
+  // Now user blurs input -> focusout triggers deferred casting room refresh to 'AI认识'!
+  shadowRoot.activeElement = null;
+  const castingDetailsNode = findNodes(shadowContainer, (n) => n.tagName === 'DETAILS')[0];
+  const castingBodyNode = castingDetailsNode.children[1];
+  castingBodyNode.dispatchEvent({ type: 'focusout' });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.match(shadowContainer.textContent, /AI认识/, 'casting list refreshes on focusout without locking stale signature');
+  disposeShadowPanel();
 });
 
 for (const run of pending) await run();

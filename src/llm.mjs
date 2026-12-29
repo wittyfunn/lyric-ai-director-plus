@@ -138,7 +138,6 @@ export const chatJson = async ({
         headers: headersFor(apiKey),
         body: JSON.stringify(body),
         timeoutMs: TIMEOUT_MS,
-        ...(signal ? { signal } : {}),
       };
       response = await raceWithSignal(fetch(url, reqInit), signal);
     } catch (error) {

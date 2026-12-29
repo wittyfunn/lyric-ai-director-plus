@@ -514,9 +514,11 @@ return { MODE_PARAMS, PARAM_GATES, EFFECT_GATES, BEAT_EFFECTS, EFFECT_DEFAULT, b
 // ---- src/host-adapter.mjs
 const __host_adapter = (() => {
 // Host adapter for Folium 2.x (backward-compatible with Folium >= 1.8).
-// Uses public `folium.visualizer` exclusively, passes dynamic `tuning` and `beatEffects` (with `parts`) schemas through, supports
-// Folium 2.1 `animationIntensity`, diffs every write to preserve rate-limit
-// budget, and records on-demand lazy snapshots before mutating any key.
+// Uses public `folium.visualizer` exclusively, passes dynamic `tuning` and
+// `beatEffects` (with `parts`) schemas through, supports Folium 2.1
+// `animationIntensity` (with startup main-context deferral), diffs every write
+// to preserve rate-limit budget, and records on-demand lazy snapshots with
+// rate-limit retry on `restore()`.
 
 const { EFFECT_DEFAULT, gatesFor, gateSatisfied, isInertValue, sanitizeParams, sanitizeEffects } = __params;
 
@@ -571,11 +573,16 @@ const createHostAdapter = (folium) => {
 
   const setMode = (mode) => {
     const v = vis();
-    if (!v) throw new Error('需要 Folia 0.8.0+（Folium 2 / 1.8+）的 folium.visualizer');
-    if (v.getMode() === mode) return false;
-    const result = v.setMode(mode);
-    if (!result.ok) throw new Error(`切换模式失败：${refusal(result)}`);
-    return true;
+    if (!v) return false;
+    try {
+      if (v.getMode() === mode) return false;
+      const result = v.setMode(mode);
+      if (!result?.ok) return false;
+      return true;
+    } catch (error) {
+      folium?.log?.warn?.('切换模式失败', { mode, message: String(error?.message ?? error) });
+      return false;
+    }
   };
 
   const fitToHost = (schema, patch) => Object.fromEntries(
@@ -623,8 +630,13 @@ const createHostAdapter = (folium) => {
     );
     if (Object.keys(diffed).length === 0) return { written: {}, notes };
 
-    const result = v.setTuning(mode, diffed);
-    if (!result.ok) return { written: {}, notes: [...notes, `参数没写进去：${refusal(result)}`] };
+    let result;
+    try {
+      result = v.setTuning(mode, diffed);
+    } catch (error) {
+      return { written: {}, notes: [...notes, `参数写入出错：${String(error?.message ?? error)}`] };
+    }
+    if (!result?.ok) return { written: {}, notes: [...notes, `参数没写进去：${refusal(result)}`] };
     const written = {};
     for (const key of Object.keys(diffed)) {
       if (key in (result.tuning ?? {})) written[key] = result.tuning[key];
@@ -695,8 +707,13 @@ const createHostAdapter = (folium) => {
     }
 
     if (Object.keys(patch).length === 0) return {};
-    const result = v.setBeatEffects(patch);
-    if (!result.ok) return {};
+    let result;
+    try {
+      result = v.setBeatEffects(patch);
+    } catch {
+      return {};
+    }
+    if (!result?.ok) return {};
 
     const out = {};
     for (const effect of result.state?.effects ?? []) {
@@ -724,9 +741,17 @@ const createHostAdapter = (folium) => {
     if (!v || getAnimationIntensity() === value) return false;
     try {
       const result = v.setAnimationIntensity(value);
-      if (!result.ok) return false;
+      if (!result?.ok) {
+        if (String(result?.reason ?? '').includes('visualizer-unavailable-in-main-context')) {
+          return { ok: false, deferred: true };
+        }
+        return false;
+      }
       return true;
-    } catch {
+    } catch (error) {
+      if (String(error?.message ?? error).includes('visualizer-unavailable-in-main-context')) {
+        return { ok: false, deferred: true };
+      }
       return false;
     }
   };
@@ -734,7 +759,14 @@ const createHostAdapter = (folium) => {
   // ------------------------------------------------------------ lazy snapshot & restore
 
   /** Captures only the keys about to be modified for the first time, keeping storage tiny. */
-  const ensureLazySnapshot = async (store, { mode = false, initialMode = null, tuningMode = null, fxIds = [], intensity = false } = {}) => {
+  const ensureLazySnapshot = async (store, {
+    mode = false,
+    initialMode = null,
+    tuningMode = null,
+    fxIds = [],
+    intensity = false,
+    initialIntensity = null,
+  } = {}) => {
     if (!vis() || !store) return null;
     const existing = await store.get('snapshot');
     const snap = {
@@ -753,7 +785,8 @@ const createHostAdapter = (folium) => {
       }
     }
     if (intensity && snap.intensity === undefined && capabilities().animationIntensity) {
-      snap.intensity = getAnimationIntensity();
+      const curIntensity = VALID_INTENSITIES.includes(initialIntensity) ? initialIntensity : getAnimationIntensity();
+      snap.intensity = curIntensity;
       dirty = true;
     }
     if (tuningMode && !(tuningMode in snap.tunings)) {
@@ -777,7 +810,6 @@ const createHostAdapter = (folium) => {
     return snap;
   };
 
-  /** Full snapshot fallback (only touches currently active mode + any non-empty beatEffects if needed). */
   const snapshot = () => {
     if (!vis()) return null;
     const curMode = getMode();
@@ -795,9 +827,23 @@ const createHostAdapter = (folium) => {
     };
   };
 
+  const writeWithRateLimitRetry = async (fn) => {
+    try {
+      let res = fn();
+      if (res && res.ok === false && res.reason === 'rate-limited') {
+        await sleep(WRITE_GAP_MS);
+        res = fn();
+      }
+      return Boolean(res?.ok);
+    } catch {
+      return false;
+    }
+  };
+
   const restore = async (saved) => {
     const v = vis();
     if (!saved || !v) return false;
+    let allOk = true;
 
     let tuningWrites = 0;
     for (const [mode, savedTuning] of Object.entries(saved.tunings ?? {})) {
@@ -811,7 +857,8 @@ const createHostAdapter = (folium) => {
       const patch = fitToHost(info.tuning, diff);
       if (Object.keys(patch).length === 0) continue;
       if (tuningWrites > 0) await sleep(WRITE_GAP_MS);
-      v.setTuning(mode, patch);
+      const ok = await writeWithRateLimitRetry(() => v.setTuning(mode, patch));
+      if (!ok) allOk = false;
       tuningWrites += 1;
     }
 
@@ -819,23 +866,37 @@ const createHostAdapter = (folium) => {
     for (const [id, savedFx] of Object.entries(saved.effects ?? {})) {
       if (!savedFx) continue;
       const now = effectState(id);
-      if (savedFx.parts) {
-        if (now.on !== savedFx.on || partsDiffer(now.parts ?? {}, savedFx.parts)) {
-          effectsPatch[id] = { on: savedFx.on, parts: { ...savedFx.parts } };
+      if (now.parts) {
+        if (savedFx.parts) {
+          if (now.on !== savedFx.on || partsDiffer(now.parts ?? {}, savedFx.parts)) {
+            effectsPatch[id] = { on: savedFx.on, parts: { ...savedFx.parts } };
+          }
+        } else if (typeof savedFx.on === 'boolean' && now.on !== savedFx.on) {
+          // [P2-1] 1.1.0 snapshot stored `{ on, strength }` for an effect that now declares `parts`: restore `on` only!
+          effectsPatch[id] = { on: savedFx.on };
         }
-      } else if (now.on !== savedFx.on || now.strength !== savedFx.strength) {
+      } else if (!savedFx.parts && (now.on !== savedFx.on || now.strength !== savedFx.strength)) {
         effectsPatch[id] = { on: savedFx.on, strength: savedFx.strength };
       }
     }
-    if (Object.keys(effectsPatch).length > 0) v.setBeatEffects(effectsPatch);
+    if (Object.keys(effectsPatch).length > 0) {
+      const ok = await writeWithRateLimitRetry(() => v.setBeatEffects(effectsPatch));
+      if (!ok) allOk = false;
+    }
 
-    if (saved.intensity && capabilities().animationIntensity) {
-      setAnimationIntensity(saved.intensity);
+    if (saved.intensity && VALID_INTENSITIES.includes(saved.intensity) && capabilities().animationIntensity) {
+      if (getAnimationIntensity() !== saved.intensity) {
+        const ok = await writeWithRateLimitRetry(() => v.setAnimationIntensity(saved.intensity));
+        if (!ok) allOk = false;
+      }
     }
     if (saved.mode && infoOf(saved.mode)) {
-      setMode(saved.mode);
+      if (getMode() !== saved.mode) {
+        const ok = await writeWithRateLimitRetry(() => v.setMode(saved.mode));
+        if (!ok) allOk = false;
+      }
     }
-    return true;
+    return allOk;
   };
 
   const shows = (mode, params, effects, intensity = null) => {
@@ -894,8 +955,9 @@ return { isHostSupported, createHostAdapter };
 // ---- src/store.mjs
 const __store = (() => {
 // Per-song memory and user preferences in the mod's 1 MB data file (`folium.storage`).
-// Enforces a 450-song LRU budget, strips redundant ranking arrays, stores compact
-// ~46B audio fingerprints, caps third-party AI mode profiles at 100, and runs
+// Enforces a 450-song LRU budget, serializes all read-modify-write mutations via
+// `writeChain`, ensures every created `song:*` entry is registered in `index`
+// (zero permanent orphan keys), caps third-party AI mode profiles at 100, and runs
 // up to 3 rounds of 1/4 oldest-song eviction on storage quota errors while
 // keeping `taste`, `casting`, `snapshot`, `stats`, and `compat` intact.
 
@@ -949,12 +1011,27 @@ const compactAudio = (fp) => {
 
 const createStore = (storage, log = null) => {
   let index = null; // song keys, most recent first
+  let indexLoadPromise = null;
+  let writeChain = Promise.resolve();
+
+  const enqueueWrite = (fn) => {
+    const task = writeChain.then(fn, fn);
+    writeChain = task.catch(() => {});
+    return task;
+  };
 
   const loadIndex = async () => {
     if (index) return index;
-    const stored = await storage.get(INDEX_KEY);
-    index = Array.isArray(stored) ? [...stored] : [];
-    return index;
+    if (!indexLoadPromise) {
+      indexLoadPromise = (async () => {
+        const stored = await storage.get(INDEX_KEY);
+        index = Array.isArray(stored) ? [...stored] : [];
+        return index;
+      })().finally(() => {
+        indexLoadPromise = null;
+      });
+    }
+    return indexLoadPromise;
   };
 
   /* Evicts oldest 1/4 song entries per round (up to 3 rounds) when hitting the 1 MB cap. */
@@ -986,9 +1063,10 @@ const createStore = (storage, log = null) => {
     throw lastError;
   };
 
-  const touch = async (songKey) => {
+  const registerInIndexUnsafe = async (songKey, moveToFront = true) => {
     const keys = await loadIndex();
     const at = keys.indexOf(songKey);
+    if (at !== -1 && !moveToFront) return;
     if (at !== -1) keys.splice(at, 1);
     keys.unshift(songKey);
     const evicted = keys.splice(MAX_SONGS);
@@ -996,18 +1074,47 @@ const createStore = (storage, log = null) => {
     await safeSet(INDEX_KEY, keys);
   };
 
-  const getSong = async (songKey) => (songKey ? (await storage.get(`${SONG_PREFIX}${songKey}`)) ?? null : null);
+  const removeFromIndexUnsafe = async (songKey) => {
+    const keys = await loadIndex();
+    const at = keys.indexOf(songKey);
+    if (at !== -1) {
+      keys.splice(at, 1);
+      await safeSet(INDEX_KEY, keys);
+    }
+  };
 
-  const putSong = async (songKey, patch, { updateLru = true } = {}) => {
+  const getSongRaw = async (songKey) => (songKey ? (await storage.get(`${SONG_PREFIX}${songKey}`)) ?? null : null);
+  const getSong = async (songKey) => {
+    await writeChain;
+    return getSongRaw(songKey);
+  };
+
+  const putSong = (songKey, patch, { updateLru = true, allowCreate = true } = {}) => enqueueWrite(async () => {
     if (!songKey) return null;
-    const entry = { ...((await getSong(songKey)) ?? {}), ...patch };
+    const existing = await getSongRaw(songKey);
+    if (!existing && !allowCreate) return null;
+    const entry = { ...(existing ?? {}), ...patch };
     for (const [k, v] of Object.entries(entry)) {
       if (v === undefined) delete entry[k];
     }
+    if (Object.keys(entry).length === 0) {
+      if (existing) {
+        await storage.delete?.(`${SONG_PREFIX}${songKey}`);
+        await removeFromIndexUnsafe(songKey);
+      }
+      return null;
+    }
     await safeSet(`${SONG_PREFIX}${songKey}`, entry);
-    if (updateLru) await touch(songKey);
+    // Always register new song:* keys in `index` even when `updateLru` is false so no orphan can ever escape LRU eviction.
+    await registerInIndexUnsafe(songKey, updateLru);
     return entry;
-  };
+  });
+
+  const deleteSong = (songKey) => enqueueWrite(async () => {
+    if (!songKey) return;
+    await storage.delete?.(`${SONG_PREFIX}${songKey}`);
+    await removeFromIndexUnsafe(songKey);
+  });
 
   const saveDecision = (songKey, decision) => {
     const intensity = decision?.intensity ?? decision?.animationIntensity;
@@ -1042,42 +1149,43 @@ const createStore = (storage, log = null) => {
     },
   });
 
-  const saveAudio = async (songKey, audioFp) => {
+  const saveAudio = (songKey, audioFp, { allowCreate = true } = {}) => {
     const compact = compactAudio(audioFp);
-    if (!songKey || !compact) return null;
-    return putSong(songKey, { a: compact }, { updateLru: false });
+    if (!songKey || !compact) return Promise.resolve(null);
+    return putSong(songKey, { a: compact }, { updateLru: false, allowCreate });
   };
 
-  const setLocked = async (songKey, locked) => {
-    if (!songKey) return null;
-    const existing = await getSong(songKey);
-    if (!existing && !locked) return null;
-    return putSong(songKey, { locked: locked ? true : undefined }, { updateLru: false });
+  const setLocked = (songKey, locked) => {
+    if (!songKey) return Promise.resolve(null);
+    return putSong(songKey, { locked: locked ? true : undefined }, { updateLru: false, allowCreate: Boolean(locked) });
   };
 
-  const setRecalibrate = async (songKey, flag) => {
-    if (!songKey) return null;
-    const existing = await getSong(songKey);
-    if (!existing && !flag) return null;
-    return putSong(songKey, { recal: flag ? 1 : undefined }, { updateLru: false });
+  const setRecalibrate = (songKey, flag) => {
+    if (!songKey) return Promise.resolve(null);
+    return putSong(songKey, { recal: flag ? 1 : undefined }, { updateLru: false, allowCreate: Boolean(flag) });
   };
 
-  const forgetDecision = async (songKey) => {
-    const entry = await getSong(songKey);
+  const forgetDecision = (songKey) => enqueueWrite(async () => {
+    const entry = await getSongRaw(songKey);
     if (!entry) return;
     delete entry.d;
     delete entry.u;
     delete entry.locked;
     delete entry.recal;
+    if (Object.keys(entry).length === 0) {
+      await storage.delete?.(`${SONG_PREFIX}${songKey}`);
+      await removeFromIndexUnsafe(songKey);
+      return;
+    }
     await safeSet(`${SONG_PREFIX}${songKey}`, entry);
-  };
+  });
 
-  const clearAllSongs = async () => {
+  const clearAllSongs = () => enqueueWrite(async () => {
     const keys = await loadIndex();
     await Promise.all(keys.map((songKey) => storage.delete?.(`${SONG_PREFIX}${songKey}`)));
     index = [];
     await safeSet(INDEX_KEY, []);
-  };
+  });
 
   // ------------------------------------------------------------ casting & mode profiles
 
@@ -1088,21 +1196,21 @@ const createStore = (storage, log = null) => {
     return { strategy, prefs };
   };
 
-  const saveCasting = async (casting) => {
+  const saveCasting = (casting) => enqueueWrite(async () => {
     const normalized = {
       strategy: VALID_STRATEGIES.includes(casting?.strategy) ? casting.strategy : 'balanced',
       prefs: casting?.prefs && typeof casting.prefs === 'object' ? casting.prefs : {},
     };
     await safeSet('casting', normalized);
     return normalized;
-  };
+  });
 
   const getModeProfiles = async () => {
     const raw = await storage.get('modeProfiles');
     return raw && typeof raw === 'object' && !Array.isArray(raw) ? { ...raw } : {};
   };
 
-  const saveModeProfiles = async (profiles) => {
+  const saveModeProfiles = (profiles) => enqueueWrite(async () => {
     const entries = Object.entries(profiles && typeof profiles === 'object' ? profiles : {});
     if (entries.length > MAX_MODE_PROFILES) {
       entries.sort((a, b) => (Number(b[1]?.at) || 0) - (Number(a[1]?.at) || 0));
@@ -1111,33 +1219,48 @@ const createStore = (storage, log = null) => {
     const capped = Object.fromEntries(entries);
     await safeSet('modeProfiles', capped);
     return capped;
-  };
+  });
 
   // ------------------------------------------------------------ recentModes, taste, snapshot, stats, compat
 
-  const getRecentModes = async () => {
+  const getRecentModesRaw = async () => {
     const stored = await storage.get(RECENT_KEY);
     if (Array.isArray(stored)) return stored.filter(Boolean).slice(0, MAX_RECENT_MODES);
     const legacy = await storage.get(LEGACY_RECENT_KEY);
     return Array.isArray(legacy) ? legacy.filter(Boolean).slice(0, MAX_RECENT_MODES) : [];
   };
 
-  const pushRecentMode = async (modeId) => {
-    const cur = await getRecentModes();
+  const getRecentModes = async () => {
+    await writeChain;
+    return getRecentModesRaw();
+  };
+
+  const pushRecentMode = (modeId) => enqueueWrite(async () => {
+    const cur = await getRecentModesRaw();
     if (!modeId) return cur;
     const next = [modeId, ...cur.filter((id) => id !== modeId)].slice(0, MAX_RECENT_MODES);
     await safeSet(RECENT_KEY, next);
     return next;
-  };
+  });
+
+  const setRecentModes = (modes) => enqueueWrite(async () => {
+    const deduped = [];
+    for (const id of Array.isArray(modes) ? modes : []) {
+      if (typeof id === 'string' && id && !deduped.includes(id)) deduped.push(id);
+      if (deduped.length >= MAX_RECENT_MODES) break;
+    }
+    await safeSet(RECENT_KEY, deduped);
+    return deduped;
+  });
 
   const getTaste = async () => (await storage.get('taste')) ?? null;
-  const saveTaste = async (taste) => { await safeSet('taste', taste); return taste; };
+  const saveTaste = (taste) => enqueueWrite(async () => { await safeSet('taste', taste); return taste; });
 
   const getSnapshot = async () => (await storage.get('snapshot')) ?? null;
-  const saveSnapshot = async (snap) => { await safeSet('snapshot', snap); return snap; };
-  const clearSnapshot = async () => { await safeSet('snapshot', null); };
+  const saveSnapshot = (snap) => enqueueWrite(async () => { await safeSet('snapshot', snap); return snap; });
+  const clearSnapshot = () => enqueueWrite(async () => { await safeSet('snapshot', null); });
 
-  const getStats = async () => ({
+  const getStatsRaw = async () => ({
     calls: 0,
     input: 0,
     output: 0,
@@ -1146,8 +1269,13 @@ const createStore = (storage, log = null) => {
     ...((await storage.get('stats')) ?? {}),
   });
 
-  const addStats = async (delta) => {
-    const cur = await getStats();
+  const getStats = async () => {
+    await writeChain;
+    return getStatsRaw();
+  };
+
+  const addStats = (delta) => enqueueWrite(async () => {
+    const cur = await getStatsRaw();
     const next = {
       calls: cur.calls + (Number(delta?.calls) || 0),
       input: cur.input + (Number(delta?.input) || 0),
@@ -1157,15 +1285,16 @@ const createStore = (storage, log = null) => {
     };
     await safeSet('stats', next);
     return next;
-  };
+  });
 
   const getCompat = async (compatKey) => (await storage.get(compatKey)) ?? {};
-  const saveCompat = async (compatKey, compat) => { await safeSet(compatKey, compat); return compat; };
+  const saveCompat = (compatKey, compat) => enqueueWrite(async () => { await safeSet(compatKey, compat); return compat; });
 
   return {
     get: (key) => storage.get(key),
-    set: (key, value) => safeSet(key, value),
+    set: (key, value) => enqueueWrite(() => safeSet(key, value)),
     getSong,
+    deleteSong,
     saveBrief: (songKey, brief) => putSong(songKey, { b: compactBrief(brief), bAt: Date.now() }),
     saveDecision,
     saveUserChoice,
@@ -1179,6 +1308,7 @@ const createStore = (storage, log = null) => {
     saveModeProfiles,
     getRecentModes,
     pushRecentMode,
+    setRecentModes,
     getTaste,
     saveTaste,
     getSnapshot,
@@ -1189,8 +1319,8 @@ const createStore = (storage, log = null) => {
     getCompat,
     saveCompat,
     clearAllSongs,
-    count: async () => (await loadIndex()).length,
-    keys: async () => [...(await loadIndex())],
+    count: async () => { await writeChain; return (await loadIndex()).length; },
+    keys: async () => { await writeChain; return [...(await loadIndex())]; },
     compactBrief,
     compactAudio,
   };
@@ -2721,17 +2851,22 @@ return { extractModId, MOD_MODE_PROFILES, DESCRIBE_MODS_SYSTEM, createModeCatalo
 const __audio_probe = (() => {
 // Dual-layer audio perception engine:
 //   Layer 1 (`readHostAnalysis`) : Zero-permission read of cached `folium.analysis`
-//                                  (Folium 2.5+) for exact BPM, beat impact & drums.
+//                                  (Folium 2.5+) for exact BPM, beat impact & drums;
+//                                  strictly distinguishes measured `accents` from
+//                                  placeholder all-1 `beats.strengths`.
 //   Layer 2 (`createAudioProbe`) : Invisible `stageLayers` audio analyser sampling
 //                                  throttled to 10 Hz (every 100 ms), aggregated by
-//                                  `songKey` across visualizer remounts, producing a
-//                                  <50B fingerprint `{ e, b, d, p, ph }` and flagging
-//                                  lyrics-vs-audio energy contradictions ("丧词炸曲").
+//                                  `songKey` across visualizer remounts, ignoring
+//                                  dead/all-zero signals (`p < 0.02`), enforcing a
+//                                  12 s minimum floor on short tracks, and notifying
+//                                  the UI on first audible sample.
 
 const { songKeyOf } = __song_context;
 
 const SAMPLE_INTERVAL_MS = 100;
 const MIN_READY_SECONDS = 45;
+const MIN_SHORT_SONG_SECONDS = 12;
+const MIN_SIGNAL_PEAK = 0.02;
 const MAX_SAMPLES_PER_SONG = 6000; // 10 min @ 10 Hz
 const MAX_CACHED_ACCUMULATORS = 4;
 
@@ -2809,15 +2944,25 @@ const readHostAnalysis = async (folium, song) => {
       spanSeconds = Math.max(1, drums.times[drums.times.length - 1] - drums.times[0]);
     }
 
-    const impactArr = Array.isArray(beats?.accents?.impact) && beats.accents.impact.length > 0
-      ? beats.accents.impact
-      : (Array.isArray(beats?.strengths) && beats.strengths.length > 0 ? beats.strengths : (drums?.strengths ?? []));
-    const trackScale = Number(beats?.accents?.trackScale ?? 1) || 1;
-    const rawImpact = meanOf(impactArr);
-    const impact = clamp01(rawImpact * (beats?.accents?.impact ? trackScale : 1));
-    const p90 = clamp01(percentileOf(impactArr, 0.9) * (beats?.accents?.impact ? trackScale : 1));
-
+    // [P0-2] Folium contract fills `beats.strengths` with all `1`s when `accents` was not measured.
+    // Never treat unmeasured placeholder `strengths` as high impact!
+    const hasAccents = Array.isArray(beats?.accents?.impact) && beats.accents.impact.length > 0;
     const drumHitsPerSec = hasDrums && spanSeconds > 0 ? drums.times.length / spanSeconds : 0;
+
+    let impact;
+    let p90;
+    if (hasAccents) {
+      const trackScale = Number(beats.accents.trackScale ?? 1) || 1;
+      impact = clamp01(meanOf(beats.accents.impact) * trackScale);
+      p90 = clamp01(percentileOf(beats.accents.impact, 0.9) * trackScale);
+    } else if (hasDrums && drums.times.length >= 8 && Array.isArray(drums.strengths) && drums.strengths.length > 0) {
+      impact = clamp01(meanOf(drums.strengths));
+      p90 = clamp01(percentileOf(drums.strengths, 0.9));
+    } else {
+      impact = 0.45;
+      p90 = 0.5;
+    }
+
     const lowShare = Array.isArray(beats?.accents?.low) && beats.accents.low.length > 0
       ? meanOf(beats.accents.low)
       : 0.45;
@@ -2829,11 +2974,18 @@ const readHostAnalysis = async (folium, song) => {
       : clamp01(hasDrums ? Math.min(1, drumHitsPerSec / 2) : 0.5);
 
     let ph = 'm';
-    if ((bpm >= 122 && impact >= 0.52) || impact >= 0.68 || (drumHitsPerSec >= 1.8 && impact >= 0.5)) {
+    if (hasAccents) {
+      if ((bpm >= 122 && impact >= 0.52) || impact >= 0.68 || (drumHitsPerSec >= 1.8 && impact >= 0.5)) {
+        ph = 'd';
+      } else if ((bpm > 0 && bpm <= 82 && impact <= 0.35 && drumHitsPerSec <= 0.4) || (impact <= 0.25 && drumHitsPerSec <= 0.25)) {
+        ph = 's';
+      }
+    } else if ((bpm >= 126 && drumHitsPerSec >= 1.5) || (drumHitsPerSec >= 2.2 && impact >= 0.55)) {
       ph = 'd';
-    } else if ((bpm > 0 && bpm <= 82 && impact <= 0.35 && drumHitsPerSec <= 0.4) || (impact <= 0.25 && drumHitsPerSec <= 0.25)) {
+    } else if (bpm > 0 && bpm <= 82 && (!hasDrums || drumHitsPerSec <= 0.35)) {
       ph = 's';
     }
+
     const paceHint = ph === 'd' ? 'dynamic' : (ph === 's' ? 'static' : 'medium');
     const out = {
       source: 'host-analysis',
@@ -2862,7 +3014,7 @@ const detectContradiction = (briefOrPace, audioFp) => {
   return false;
 };
 
-const createAudioProbe = ({ enabled = () => true, onFingerprintReady = null } = {}) => {
+const createAudioProbe = ({ enabled = () => true, onFingerprintReady = null, onCollectingStart = null } = {}) => {
   const accumulators = new Map(); // songKey -> stats
   let activeKey = null;
 
@@ -2876,6 +3028,8 @@ const createAudioProbe = ({ enabled = () => true, onFingerprintReady = null } = 
         key,
         lastSampleTs: null,
         samples: 0,
+        audibleSamples: 0,
+        notifiedCollecting: false,
         duration: Number(duration) || 0,
         powerSum: 0,
         bassSum: 0,
@@ -2895,16 +3049,20 @@ const createAudioProbe = ({ enabled = () => true, onFingerprintReady = null } = 
   const isReady = (acc) => {
     if (!acc) return false;
     const sampledSeconds = acc.samples * (SAMPLE_INTERVAL_MS / 1000);
-    if (sampledSeconds >= MIN_READY_SECONDS) return true;
-    if (acc.duration > 0 && sampledSeconds >= acc.duration * 0.5) return true;
-    return false;
+    const threshold = acc.duration > 0
+      ? Math.max(MIN_SHORT_SONG_SECONDS, Math.min(MIN_READY_SECONDS, acc.duration * 0.5))
+      : MIN_READY_SECONDS;
+    return sampledSeconds >= threshold;
   };
 
   const buildFingerprint = (acc) => {
     if (!acc || acc.samples === 0) return null;
+    const pRaw = percentileOf(acc.powers, 0.9);
+    // [P1-4] Reject silent / unanalysed external Stage sources whose readings stay near 0.
+    if (pRaw < MIN_SIGNAL_PEAK) return null;
     const e = round2(acc.powerSum / acc.samples);
     const b = round2(acc.bassSum / acc.samples);
-    const p = round2(percentileOf(acc.powers, 0.9));
+    const p = round2(pRaw);
     const dynRaw = acc.chorusCount >= 5 && acc.verseCount >= 5
       ? Math.max(0, acc.chorusSum / acc.chorusCount - acc.verseSum / acc.verseCount)
       : Math.max(0, p - e);
@@ -2970,6 +3128,14 @@ const createAudioProbe = ({ enabled = () => true, onFingerprintReady = null } = 
     acc.bassSum += bassDrive;
     acc.powers.push(power);
 
+    if (power >= MIN_SIGNAL_PEAK || bassDrive >= MIN_SIGNAL_PEAK) {
+      acc.audibleSamples += 1;
+      if (!acc.notifiedCollecting) {
+        acc.notifiedCollecting = true;
+        onCollectingStart?.(key);
+      }
+    }
+
     const lineIdx = typeof ctx.getLineIndex === 'function' ? ctx.getLineIndex() : -1;
     if (lineIdx >= 0 && Array.isArray(ctx.lines) && ctx.lines[lineIdx]) {
       if (ctx.lines[lineIdx].isChorus) {
@@ -2994,7 +3160,7 @@ const createAudioProbe = ({ enabled = () => true, onFingerprintReady = null } = 
     if (key) {
       activeKey = key;
       const acc = ensureAccumulator(key, typeof ctx?.getDuration === 'function' ? ctx.getDuration() : 0);
-      acc.lastSampleTs = null; // allow immediate first sample on new mount clock
+      acc.lastSampleTs = null;
     }
     const stopFrame = ctx?.onFrame?.((ts) => onFrame(ctx, ts));
     return () => {
@@ -3006,11 +3172,12 @@ const createAudioProbe = ({ enabled = () => true, onFingerprintReady = null } = 
     const acc = songKey ? accumulators.get(songKey) : null;
     if (!acc) return { collecting: false, sampledSeconds: 0, ready: false, fingerprint: null };
     const sampledSeconds = Math.round(acc.samples * (SAMPLE_INTERVAL_MS / 1000) * 10) / 10;
+    const fp = acc.flushed ?? (isReady(acc) ? buildFingerprint(acc) : null);
     return {
-      collecting: enabled() && !acc.flushed && acc.samples > 0,
+      collecting: enabled() && !acc.flushed && acc.audibleSamples > 0,
       sampledSeconds,
-      ready: Boolean(acc.flushed) || isReady(acc),
-      fingerprint: acc.flushed ?? (isReady(acc) ? buildFingerprint(acc) : null),
+      ready: Boolean(fp),
+      fingerprint: fp,
     };
   };
 
@@ -3169,6 +3336,7 @@ const { addFeedback, normalizeTaste } = __taste;
 
 const SONG_KEY_PREFIX = 'song:';
 const DECISION_KEY_PREFIX = 'decisions:';
+const MAX_IMPORT_BYTES = 10 * 1024 * 1024; // 10 MB safety ceiling
 
 const safeJsonParse = (value) => {
   if (typeof value !== 'string') return value;
@@ -3290,8 +3458,16 @@ const pickViaDomInput = () => new Promise((resolve) => {
       finish({ ok: false, reason: 'cancelled' });
       return;
     }
+    if (Number(file.size) > MAX_IMPORT_BYTES) {
+      finish({ ok: false, reason: '文件超过 10 MB 上限，无法导入' });
+      return;
+    }
     try {
       const raw = await file.text();
+      if (raw.length > MAX_IMPORT_BYTES) {
+        finish({ ok: false, reason: '文件超过 10 MB 上限，无法导入' });
+        return;
+      }
       finish({ ok: true, raw, name: file.name });
     } catch (error) {
       finish({ ok: false, reason: String(error?.message ?? error) });
@@ -3308,14 +3484,24 @@ const pickAndReadLegacyFile = async (folium) => {
     try {
       const picked = await folium.ui.pickFile({ accept: 'any' });
       if (!picked) return { ok: false, reason: 'cancelled' };
+      if (Number(picked.size) > MAX_IMPORT_BYTES) {
+        return { ok: false, reason: '文件超过 10 MB 上限，无法导入' };
+      }
       if (typeof globalThis.fetch === 'function' && picked.url) {
         const res = await globalThis.fetch(picked.url);
+        if (!res?.ok) return { ok: false, reason: `读取文件失败（HTTP ${res?.status ?? 'error'}）` };
+        const headerLen = Number(res.headers?.get?.('content-length') ?? 0);
+        if (headerLen > MAX_IMPORT_BYTES) return { ok: false, reason: '文件超过 10 MB 上限，无法导入' };
         const raw = await res.text();
+        if (raw.length > MAX_IMPORT_BYTES) return { ok: false, reason: '文件超过 10 MB 上限，无法导入' };
         return { ok: true, raw, name: picked.name ?? '' };
       }
       if (typeof folium?.net?.fetch === 'function' && picked.url) {
         const res = await folium.net.fetch(picked.url, { method: 'GET' });
-        return { ok: true, raw: res.text(), name: picked.name ?? '' };
+        if (!res?.ok) return { ok: false, reason: `读取文件失败（HTTP ${res?.status ?? 'error'}）` };
+        const raw = res.text();
+        if (raw.length > MAX_IMPORT_BYTES) return { ok: false, reason: '文件超过 10 MB 上限，无法导入' };
+        return { ok: true, raw, name: picked.name ?? '' };
       }
       return { ok: false, reason: 'no-fetch' };
     } catch (error) {
@@ -3412,7 +3598,7 @@ const mergeLegacyIntoStore = async (store, parsed, liveModeIds = null) => {
 
   return summary;
 };
-return { parseLegacyData, pickAndReadLegacyFile, mergeLegacyIntoStore };
+return { MAX_IMPORT_BYTES, parseLegacyData, pickAndReadLegacyFile, mergeLegacyIntoStore };
 })();
 
 // ---- src/providers.mjs
@@ -3619,7 +3805,6 @@ const chatJson = async ({
         headers: headersFor(apiKey),
         body: JSON.stringify(body),
         timeoutMs: TIMEOUT_MS,
-        ...(signal ? { signal } : {}),
       };
       response = await raceWithSignal(fetch(url, reqInit), signal);
     } catch (error) {
@@ -3709,9 +3894,12 @@ const __director = (() => {
 //   - Line-boundary `isSafeMoment` + 8s forced timeout fallback + `applyToken`
 //     decoupled from global `busy` (waiting for a gap never blocks buttons or prefetch).
 //   - Minimalist 3-state remembered-song anti-repeat routing (`locked` / preferred /
-//     0-cost slide to `altMode + altParams` or snapshot-reset local substitute).
-//   - Independent dimension yielding (`userOverrodeMode` vs `userOverrodeIntensity`).
-//   - Instant non-blocking `chooseMode` with `manualTuneEpoch` + `AbortController`.
+//     0-cost slide to guarded `altMode + altParams` or snapshot-reset local substitute),
+//     isolated per song via `current.priorRecent`.
+//   - Independent dimension yielding (`userOverrodeMode` vs `userOverrodeIntensity`)
+//     with startup grace-period protection and first-theme deferred intensity write.
+//   - Instant non-blocking `chooseMode` with `manualTuneEpoch` + `AbortController`,
+//     plus WYSIWYL locking on anti-repeat swaps.
 //   - Dual-layer audio perception (`folium.analysis` + `stageLayers` probe + post-listen `recal`).
 //   - Silent background batch recognition of unknown third-party mods (`describeMods`).
 
@@ -3733,16 +3921,10 @@ const DEFAULT_SETTLE_MS = 8000;
 const SAFE_POLL_MS = 120;
 const CACHED_PRICE_RATIO = 0.1;
 const DESCRIBE_BATCH_SIZE = 15;
+const VALID_INTENSITIES = ['calm', 'normal', 'chaotic'];
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/**
- * Line-boundary safe switch window:
- *   - Untimed / instrumental tracks -> always safe.
- *   - >= 0.3s before the first sung line, or >= the end of the last sung line -> safe.
- *   - Any boundary window from `line[i].endTime` up to `line[i+1].startTime + 0.35s` -> safe.
- *   - Middle of a sung line -> wait for next line boundary (up to 8s timeout).
- */
 const isSafeMoment = (lines, pos) => {
   const timed = (Array.isArray(lines) ? lines : [])
     .filter((line) => Number.isFinite(line?.startTime) && Number.isFinite(line?.endTime))
@@ -3757,7 +3939,7 @@ const isSafeMoment = (lines, pos) => {
 };
 
 const clampIntensityByAxes = (intensity, songAxes) => {
-  let val = ['calm', 'normal', 'chaotic'].includes(intensity) ? intensity : 'normal';
+  let val = VALID_INTENSITIES.includes(intensity) ? intensity : 'normal';
   if ((songAxes.pace === 'static' || songAxes.valence === 'melancholic') && songAxes.pace !== 'dynamic' && val === 'chaotic') {
     val = 'normal';
   }
@@ -3788,7 +3970,10 @@ const createDirector = ({
   let manualTuneEpoch = 0;
   let manualTuneAbort = null;
   let decideAbort = null;
+  let prepareAbort = null;
   let disposed = false;
+  let themeReady = false;
+  let pendingIntensity = null; // { key, value }
 
   let current = null;
   let next = null;
@@ -3801,6 +3986,14 @@ const createDirector = ({
   let taste = emptyTaste();
   let settleTimer = null;
   let prepareTimer = null;
+
+  const safeToast = (msg, opts) => {
+    try {
+      folium.ui?.toast?.(msg, opts);
+    } catch {
+      // UI may not be mounted during early startup window.
+    }
+  };
 
   const emit = () => {
     try {
@@ -3824,16 +4017,38 @@ const createDirector = ({
     if (target === current || target === next) emit();
   };
 
+  const shouldFlagRecalibrate = (brief, decision, fp) => {
+    if (!fp) return false;
+    const briefPace = brief ? inferSongAxes(brief, null).pace : null;
+    if (briefPace && detectContradiction(briefPace, fp)) return true;
+    // [P1-4] Catch `medium` brief songs ("丧词炸曲") that picked a static mode or calm intensity when real audio is dynamic!
+    if (fp.ph === 'd' && decision?.mode) {
+      const pickedProfile = catalog.profileOf(decision.mode);
+      if (pickedProfile?.pace === 'static' || decision.intensity === 'calm') return true;
+    }
+    return false;
+  };
+
   const probe = audioProbe ?? createAudioProbe({
     enabled: () => settings().audioProbe !== false,
+    onCollectingStart: () => emit(),
     onFingerprintReady: (songKey, fp) => {
       (async () => {
-        await store.saveAudio(songKey, fp);
-        const entry = await store.getSong(songKey);
-        const briefPace = entry?.b ? inferSongAxes(entry.b, null).pace : null;
-        if (briefPace && detectContradiction(briefPace, fp)) {
+        const values = settings();
+        const isCurrentInstrumental = current?.key === songKey && current?.instrumental;
+        const existing = await store.getSong(songKey);
+        const hasPersistedSong = Boolean(existing?.b || existing?.d || existing?.u);
+
+        // [P1-6] Never create permanent orphan `song:*` records for instrumental tracks or when `remember` is turned off.
+        if (!isCurrentInstrumental && (values.remember || hasPersistedSong)) {
+          await store.saveAudio(songKey, fp, { allowCreate: Boolean(values.remember) });
+          const freshEntry = await store.getSong(songKey);
+          const activeBrief = freshEntry?.b ?? (current?.key === songKey ? current?.brief : null);
+          const activeDecision = freshEntry?.u ?? freshEntry?.d ?? (current?.key === songKey ? current?.decision : null);
           const alreadyCalibrated = current?.key === songKey && current?.usedRealAudio;
-          if (!alreadyCalibrated) await store.setRecalibrate(songKey, true);
+          if (!alreadyCalibrated && shouldFlagRecalibrate(activeBrief, activeDecision, fp)) {
+            await store.setRecalibrate(songKey, true);
+          }
         }
         if (current?.key === songKey) {
           current.audioFp = fp;
@@ -3852,6 +4067,18 @@ const createDirector = ({
   const nameOf = (modeId) => catalog.labelOf(modeId);
   const pureMusicDetector = () => (typeof folium?.lyrics?.isPureMusicText === 'function' ? (t) => folium.lyrics.isPureMusicText(t) : null);
   const beatFxOn = () => settings().beatFx !== false && ['on', 'cached'].includes(host.beatMode());
+
+  // [P1-5] Single-slot per-song recentModes update based on `target.priorRecent`
+  const recordSongRecentMode = async (target, modeId) => {
+    if (!modeId) return;
+    const base = Array.isArray(target?.priorRecent) ? target.priorRecent : recentModes;
+    const nextRecent = [modeId, ...base.filter((id) => id !== modeId)].slice(0, 4);
+    if (typeof store.setRecentModes === 'function') {
+      recentModes = await store.setRecentModes(nextRecent).catch(() => nextRecent);
+    } else {
+      recentModes = await store.pushRecentMode(modeId).catch(() => nextRecent);
+    }
+  };
 
   // ------------------------------------------------------------ accounting & LLM
 
@@ -3934,7 +4161,7 @@ const createDirector = ({
         recognized += Object.keys(parsed).length;
         if (Object.keys(parsed).length > 0) await catalog.saveGeneratedProfiles(parsed);
       }
-      if (current?.brief) current.ranked = rankForPanel(current.brief, current.audioFp);
+      if (current?.brief) current.ranked = rankForPanel(current.brief, current.audioFp, current.priorRecent);
       return `已认识 ${recognized} 个新模组`;
     } catch (error) {
       if (!silent) throw error;
@@ -3998,14 +4225,14 @@ const createDirector = ({
 
   const aiPickOf = (target) => (target?.decision && !['user-memory'].includes(target.decidedBy) ? target.decision.mode : null);
 
-  const rankForPanel = (brief, audioFp = null) => {
+  const rankForPanel = (brief, audioFp = null, recentBaseline = null) => {
     if (!brief) return null;
     const modes = syncCatalogModes();
     const bias = settings().learnTaste && taste.items.length > 0 ? tasteBias(taste, briefPrint(brief)) : {};
     return rankModes(brief, modes, {
       profileOf: catalog.profileOf,
       isModMode: catalog.isModMode,
-      recentModes,
+      recentModes: Array.isArray(recentBaseline) ? recentBaseline : (current?.priorRecent ?? recentModes),
       tasteBiasMap: bias,
       casting: catalog.getCasting(),
       audioFp,
@@ -4027,15 +4254,16 @@ const createDirector = ({
     const intensityVal = plan.intensity ?? plan.animationIntensity ?? null;
     const willWriteIntensity = values.adjustIntensity !== false
       && !target?.userOverrodeIntensity
-      && ['calm', 'normal', 'chaotic'].includes(intensityVal)
+      && VALID_INTENSITIES.includes(intensityVal)
       && host.capabilities().animationIntensity;
 
+    // [P1-2] Do not write pre-theme default intensity into snapshot before confirming main-context readiness!
     await host.ensureLazySnapshot(store, {
       mode: willWriteMode || Boolean(initialMode),
       initialMode,
       tuningMode: willWriteParams ? plan.mode : null,
       fxIds: willWriteFx ? Object.keys(fxRaw) : [],
-      intensity: willWriteIntensity,
+      intensity: willWriteIntensity && themeReady,
     });
 
     const switched = willWriteMode ? host.setMode(plan.mode) : false;
@@ -4060,10 +4288,22 @@ const createDirector = ({
 
     let intensityApplied = false;
     if (willWriteIntensity) {
-      intensityApplied = host.setAnimationIntensity(intensityVal);
+      const preIntensity = host.getAnimationIntensity();
+      const res = host.setAnimationIntensity(intensityVal);
+      if (res && typeof res === 'object' && res.deferred) {
+        // Defer snapshot & intensity write until first real `theme.changed` arrives!
+        pendingIntensity = { key: target?.key ?? null, value: intensityVal };
+      } else {
+        themeReady = true;
+        pendingIntensity = null;
+        if (res === true) {
+          intensityApplied = true;
+          await host.ensureLazySnapshot(store, { intensity: true, initialIntensity: preIntensity });
+        }
+      }
     }
 
-    recentModes = await store.pushRecentMode(plan.mode).catch(() => recentModes);
+    await recordSongRecentMode(target, plan.mode);
     return { switched, written, notes, fx, intensityApplied };
   };
 
@@ -4193,11 +4433,12 @@ const createDirector = ({
     rebrief = false,
     recalibrate = false,
     persist = true,
-    recent = recentModes,
+    recent = null,
     avoid = null,
     signal = null,
   }) => {
     const values = settings();
+    const recentList = Array.isArray(recent) ? recent : (job?.priorRecent ?? recentModes);
     const hostAudio = values.audioProbe !== false ? await readHostAnalysis(folium, song) : null;
     const audioFp = hostAudio ?? entry?.a ?? null;
     const audioSummary = hostAudio?.summary ?? summarizeAudioFingerprint(audioFp);
@@ -4232,7 +4473,7 @@ const createDirector = ({
     const rankRes = rankModes(brief, liveModes, {
       profileOf: catalog.profileOf,
       isModMode: catalog.isModMode,
-      recentModes: recent,
+      recentModes: recentList,
       tasteBiasMap: useTaste ? tasteBias(taste, print) : {},
       casting,
       audioFp,
@@ -4245,7 +4486,7 @@ const createDirector = ({
     const examples = useTaste ? similarExamples(taste, print, key) : [];
     job.tasteUsed = examples.length;
 
-    const topCandidates = pickTopCandidates(ranked, recent, 4).map((item) => ({
+    const topCandidates = pickTopCandidates(ranked, recentList, 4).map((item) => ({
       ...item,
       modeInfo: liveMap.get(item.id) ?? null,
     }));
@@ -4285,7 +4526,7 @@ const createDirector = ({
         title: song?.title ?? '',
         artist: song?.artist ?? '',
         previous: force || recalibrate ? null : (entry?.d ?? null),
-        recentModes: recent.filter((id) => liveMap.has(id)),
+        recentModes: recentList.filter((id) => liveMap.has(id)),
         userHint: values.userHint,
         effects,
         taste: useTaste ? { summary: summaryText(), examples: examples.map((item) => describeItem(item, nameOf)) } : null,
@@ -4324,11 +4565,134 @@ const createDirector = ({
     if (persist && values.remember && !job.instrumental) {
       await store.saveDecision(key, decision);
       if (entry?.recal) await store.setRecalibrate(key, false);
+      // [P1-4] If audio fingerprint landed during a slow >45s LLM call, re-check contradiction right after saving!
+      if (!job.usedRealAudio) {
+        const latestEntry = await store.getSong(key);
+        if (latestEntry?.a && shouldFlagRecalibrate(brief, decision, latestEntry.a)) {
+          await store.setRecalibrate(key, true);
+        }
+      }
+    } else if (job.instrumental && typeof store.deleteSong === 'function') {
+      // [P1-6] Clean up any audio-only entry written before discovering the song had no lyrics.
+      const latestEntry = await store.getSong(key);
+      if (latestEntry && !latestEntry.b && !latestEntry.d && !latestEntry.u) {
+        await store.deleteSong(key);
+      }
     }
     return decision;
   };
 
-  // ------------------------------------------------------------ active song & next song
+  // ------------------------------------------------------------ remembered-song routing (full guardrail check)
+
+  /** Minimalist 3-state remembered-song playback router (`locked` / `remembered` / `anti-repeat`). */
+  const routeRememberedSong = (entry, liveModes, priorRecent = recentModes) => {
+    const liveMap = new Map(liveModes.map((m) => [m.id, m]));
+    const casting = catalog.getCasting();
+    const castingPrefs = casting.prefs ?? {};
+    const isUsable = (id, ignoreBan = false) => Boolean(id && liveMap.has(id) && (ignoreBan || castingPrefs[id]?.status !== 'ban'));
+
+    const locked = Boolean(entry.locked);
+    const base = entry.u
+      ? {
+        mode: entry.u.mode,
+        params: entry.u.params ?? {},
+        fx: entry.u.fx ?? {},
+        intensity: entry.u.intensity ?? entry.d?.intensity ?? 'normal',
+        altMode: entry.d?.altMode ?? (entry.d?.mode && entry.d.mode !== entry.u.mode ? entry.d.mode : null),
+        altParams: entry.d?.altMode ? (entry.d?.altParams ?? {}) : (entry.d?.mode !== entry.u.mode ? (entry.d?.params ?? {}) : {}),
+        reason: '你之前选定的模式',
+        confidence: 1,
+      }
+      : entry.d;
+
+    if (!base?.mode || !isUsable(base.mode, locked)) return null;
+
+    // State 1: Locked -> always play preferred mode, even if colliding
+    if (locked) {
+      return { plan: base, phase: 'locked', decidedBy: 'locked', swapped: false };
+    }
+
+    const lastPlayed = priorRecent?.[0] ?? null;
+    // State 2: Unlocked and no collision with previous song
+    if (!lastPlayed || base.mode !== lastPlayed) {
+      return {
+        plan: base,
+        phase: 'remembered',
+        decidedBy: entry.u ? 'user-memory' : 'memory',
+        swapped: false,
+      };
+    }
+
+    // State 3: Unlocked and colliding with previous song -> 0-cost slide with full hard-guardrail validation ([P1-3])!
+    let rankedList = null;
+    let guardedIds = null;
+    if (entry.b) {
+      const bias = settings().learnTaste && taste.items.length > 0 ? tasteBias(taste, briefPrint(entry.b)) : {};
+      rankedList = rankModes(entry.b, liveModes, {
+        profileOf: catalog.profileOf,
+        isModMode: catalog.isModMode,
+        recentModes: priorRecent,
+        tasteBiasMap: bias,
+        casting,
+        audioFp: entry.a ?? null,
+      }).ranked;
+      guardedIds = new Set(rankedList.map((r) => r.id));
+    }
+
+    const altAllowedByGuard = !guardedIds || guardedIds.has(base.altMode);
+    if (base.altMode && base.altMode !== lastPlayed && base.altMode !== 'still' && isUsable(base.altMode, false) && altAllowedByGuard) {
+      const altInfo = liveMap.get(base.altMode);
+      return {
+        plan: {
+          mode: base.altMode,
+          params: sanitizeParams(base.altMode, base.altParams ?? {}, altInfo?.tuning ?? {}),
+          fx: {},
+          intensity: base.intensity,
+          reason: `防撞车，临时换了个同风格（原首选：${nameOf(base.mode)}）`,
+          confidence: base.confidence ?? 0.85,
+        },
+        phase: 'anti-repeat',
+        decidedBy: 'anti-repeat',
+        swapped: true,
+        primaryMode: base.mode,
+      };
+    }
+
+    let localCandidate = null;
+    if (rankedList) {
+      localCandidate = rankedList.find((r) => r.id !== lastPlayed && r.id !== 'still' && isUsable(r.id, false))
+        ?? rankedList.find((r) => r.id !== lastPlayed && isUsable(r.id, false));
+    } else {
+      // [P1-3] Brief-less legacy import fallback: exclude `still` and prefer conservative medium/neutral modes!
+      const usablePool = liveModes.filter((m) => m.id !== 'still' && m.id !== lastPlayed && isUsable(m.id, false));
+      localCandidate = usablePool.find((m) => {
+        const p = catalog.profileOf(m);
+        return p.pace === 'medium' && p.valence === 'neutral';
+      }) ?? usablePool.find((m) => catalog.profileOf(m).pace === 'medium') ?? usablePool[0] ?? null;
+    }
+
+    if (localCandidate) {
+      return {
+        plan: {
+          mode: localCandidate.id,
+          params: {},
+          resetFromSnapshot: true,
+          fx: {},
+          intensity: base.intensity,
+          reason: `防撞车，临时换了个同风格（原首选：${nameOf(base.mode)}）`,
+          confidence: base.confidence ?? 0.8,
+        },
+        phase: 'anti-repeat',
+        decidedBy: 'anti-repeat',
+        swapped: true,
+        primaryMode: base.mode,
+      };
+    }
+
+    return { plan: base, phase: 'remembered', decidedBy: 'memory', swapped: false };
+  };
+
+  // ------------------------------------------------------------ next-song prefetch
 
   const nextSong = () => {
     const playback = folium.playback;
@@ -4366,7 +4730,30 @@ const createDirector = ({
       emit();
       return;
     }
-    if (next?.key === key && (next.promise || ['ready', 'remembered'].includes(next.phase))) return;
+
+    // [P1-5] Deduplicated recent list for prefetch, honoring `current.userMode`
+    const activeCurMode = current.userMode ?? current.decision?.mode ?? host.getMode();
+    const basePrior = Array.isArray(current.priorRecent) ? current.priorRecent : recentModes;
+    const prefetchRecent = [activeCurMode, ...basePrior.filter((id) => id !== activeCurMode)].filter(Boolean).slice(0, 4);
+
+    if (next?.key === key) {
+      if (next.promise || next.phase === 'remembered') return;
+      if (next.phase === 'ready') {
+        if (next.decision?.mode && next.decision.mode === activeCurMode) {
+          const savedNext = (await store.getSong(key)) ?? { b: next.brief, d: next.decision };
+          const rerouted = routeRememberedSong(savedNext, syncCatalogModes(), prefetchRecent);
+          if (rerouted) {
+            next.decision = rerouted.plan;
+            emit();
+          }
+        }
+        return;
+      }
+    }
+
+    prepareAbort?.abort();
+    const controller = new AbortController();
+    prepareAbort = controller;
 
     const job = {
       song,
@@ -4379,8 +4766,8 @@ const createDirector = ({
     next = job;
     const entry = (await store.getSong(key)) ?? {};
     if ((entry.d || entry.u) && !entry.recal) {
-      const pref = entry.u ? { mode: entry.u.mode, params: entry.u.params ?? {}, fx: entry.u.fx ?? {}, reason: '你之前选定的模式' } : entry.d;
-      job.decision = pref;
+      const routed = routeRememberedSong(entry, syncCatalogModes(), prefetchRecent);
+      job.decision = routed?.plan ?? (entry.u ? { mode: entry.u.mode, params: entry.u.params ?? {}, fx: entry.u.fx ?? {}, reason: '你之前选定的模式' } : entry.d);
       setPhase(job, 'remembered', '已记住，切歌时自动防撞套用');
       return;
     }
@@ -4396,6 +4783,7 @@ const createDirector = ({
           setPhase(job, 'skipped', error?.code === 'unsupported' ? '本地歌曲播放时再决定' : '暂未拿到歌词，播放时再决定');
           return;
         }
+        if (controller.signal.aborted) return;
         if (lyrics.isPureMusic || lyrics.lines.length === 0) {
           setPhase(job, 'skipped', '纯音乐或无歌词，播放时再决定');
           return;
@@ -4410,11 +4798,15 @@ const createDirector = ({
         theme: null,
         entry,
         recalibrate: Boolean(entry.recal),
-        recent: [current?.decision?.mode, ...recentModes].filter(Boolean).slice(0, 4),
+        recent: prefetchRecent,
+        signal: controller.signal,
       });
-      setPhase(job, 'ready', '已提前准备好，切过去直接套用');
+      if (!controller.signal.aborted) {
+        setPhase(job, 'ready', '已提前准备好，切过去直接套用');
+      }
     })()
       .catch((error) => {
+        if (error?.name === 'AbortError' || error?.aborted || controller.signal.aborted) return;
         log?.warn?.('提前准备下一首失败', { message: String(error?.message ?? error) });
         setPhase(job, 'error', String(error?.message ?? error));
       })
@@ -4449,6 +4841,7 @@ const createDirector = ({
         durationSeconds: folium.playback.getState().duration,
         theme: lastTheme.at >= target.startedAt ? lastTheme.theme : null,
         entry,
+        recent: target.priorRecent ?? recentModes,
         ...options,
         signal: controller.signal,
       });
@@ -4467,7 +4860,7 @@ const createDirector = ({
         prepareNext();
         const applied = await applyWhenSafe(gen, target, decision, 'applied');
         if (applied && gen === generation && !target.userOverrodeMode) {
-          folium.ui?.toast?.(`AI 导演：${nameOf(decision.mode)}${decision.reason ? `——${decision.reason}` : ''}`);
+          safeToast(`AI 导演：${nameOf(decision.mode)}${decision.reason ? `——${decision.reason}` : ''}`);
         }
       })
       .catch((error) => {
@@ -4477,92 +4870,16 @@ const createDirector = ({
       });
   };
 
-  /** Minimalist 3-state remembered-song playback router (`locked` / `remembered` / `anti-repeat`). */
-  const routeRememberedSong = (entry, liveModes) => {
-    const liveMap = new Map(liveModes.map((m) => [m.id, m]));
-    const castingPrefs = catalog.getCasting().prefs ?? {};
-    const isUsable = (id, ignoreBan = false) => Boolean(id && liveMap.has(id) && (ignoreBan || castingPrefs[id]?.status !== 'ban'));
-
-    const locked = Boolean(entry.locked);
-    const base = entry.u
-      ? {
-        mode: entry.u.mode,
-        params: entry.u.params ?? {},
-        fx: entry.u.fx ?? {},
-        intensity: entry.u.intensity ?? entry.d?.intensity ?? 'normal',
-        altMode: entry.d?.altMode ?? (entry.d?.mode && entry.d.mode !== entry.u.mode ? entry.d.mode : null),
-        altParams: entry.d?.altMode ? (entry.d?.altParams ?? {}) : (entry.d?.mode !== entry.u.mode ? (entry.d?.params ?? {}) : {}),
-        reason: '你之前选定的模式',
-        confidence: 1,
-      }
-      : entry.d;
-
-    if (!base?.mode || !isUsable(base.mode, locked)) return null;
-
-    // State 1: Locked -> always play preferred mode, even if colliding
-    if (locked) {
-      return { plan: base, phase: 'locked', decidedBy: 'locked', swapped: false };
-    }
-
-    const lastPlayed = recentModes[0] ?? null;
-    // State 2: Unlocked and no collision with just-played song
-    if (!lastPlayed || base.mode !== lastPlayed) {
-      return {
-        plan: base,
-        phase: 'remembered',
-        decidedBy: entry.u ? 'user-memory' : 'memory',
-        swapped: false,
-      };
-    }
-
-    // State 3: Unlocked and colliding with just-played mode -> 0-cost slide!
-    if (base.altMode && base.altMode !== lastPlayed && isUsable(base.altMode, false)) {
-      const altInfo = liveMap.get(base.altMode);
-      return {
-        plan: {
-          mode: base.altMode,
-          params: sanitizeParams(base.altMode, base.altParams ?? {}, altInfo?.tuning ?? {}),
-          fx: {},
-          intensity: base.intensity,
-          reason: `防撞车，临时换了个同风格（原首选：${nameOf(base.mode)}）`,
-          confidence: base.confidence ?? 0.85,
-        },
-        phase: 'anti-repeat',
-        decidedBy: 'anti-repeat',
-        swapped: true,
-        primaryMode: base.mode,
-      };
-    }
-
-    const localCandidate = (current?.ranked ?? []).find((r) => r.id !== lastPlayed && isUsable(r.id, false))
-      ?? liveModes.find((m) => m.id !== lastPlayed && isUsable(m.id, false));
-    if (localCandidate) {
-      return {
-        plan: {
-          mode: localCandidate.id,
-          params: {},
-          resetFromSnapshot: true,
-          fx: {},
-          intensity: base.intensity,
-          reason: `防撞车，临时换了个同风格（原首选：${nameOf(base.mode)}）`,
-          confidence: base.confidence ?? 0.8,
-        },
-        phase: 'anti-repeat',
-        decidedBy: 'anti-repeat',
-        swapped: true,
-        primaryMode: base.mode,
-      };
-    }
-
-    return { plan: base, phase: 'remembered', decidedBy: 'memory', swapped: false };
-  };
-
   // ------------------------------------------------------------ event handlers
 
   const onSong = async (song) => {
     if (settleTimer) settleSwitch(current).catch(() => {});
     decideAbort?.abort();
     manualTuneAbort?.abort();
+    prepareAbort?.abort();
+    prepareAbort = null;
+    manualTuneEpoch += 1;
+    pendingIntensity = null;
     generation += 1;
     applyToken += 1;
     const gen = generation;
@@ -4582,6 +4899,7 @@ const createDirector = ({
       audioFp: null,
       usedRealAudio: false,
       antiRepeatSwapped: false,
+      priorRecent: [],
     } : null;
 
     if (!current) {
@@ -4594,6 +4912,7 @@ const createDirector = ({
     }
 
     recentModes = await store.getRecentModes();
+    current.priorRecent = [...recentModes];
 
     if (next?.key === key && next.promise) {
       setPhase(current, 'waiting-prepare', '这首歌正在提前准备中，马上好');
@@ -4607,7 +4926,7 @@ const createDirector = ({
     current.brief = entry?.b ?? null;
     current.audioFp = entry?.a ?? null;
     current.locked = Boolean(entry?.locked);
-    current.ranked = rankForPanel(current.brief, current.audioFp);
+    current.ranked = rankForPanel(current.brief, current.audioFp, current.priorRecent);
 
     if (entry?.recal && entry?.b && settings().autoDecide) {
       setPhase(current, 'deciding', '上次听完发现节奏反差，正在自动校准舞台');
@@ -4617,7 +4936,7 @@ const createDirector = ({
 
     if ((entry?.u || entry?.d) && settings().remember) {
       const liveModes = syncCatalogModes();
-      const routed = routeRememberedSong(entry, liveModes);
+      const routed = routeRememberedSong(entry, liveModes, current.priorRecent);
       if (routed) {
         current.decision = routed.plan;
         current.decidedBy = routed.decidedBy;
@@ -4650,7 +4969,7 @@ const createDirector = ({
     current.userOverrodeMode = true;
     current.userMode = mode;
     applyToken += 1;
-    store.pushRecentMode(mode).then((list) => { recentModes = list; }).catch(() => {});
+    recordSongRecentMode(current, mode).catch(() => {});
     if (settings().remember) store.saveUserChoice(current.key, mode).catch(() => {});
     setPhase(current, 'user', `你手动换成了 ${nameOf(mode)}`);
     prepareNext();
@@ -4661,10 +4980,37 @@ const createDirector = ({
 
   const onAnimationIntensityChanged = (_intensity, origin) => {
     if (!current || host.isOwnWrite(origin)) return;
-    if (performance.now() - current.startedAt < userChangeGraceMs && origin?.kind !== 'user') return;
-    // Independent dimension yielding: only stops overwriting intensity on this song!
+    // [P1-1] Folia emits `origin.kind === 'user'` on host-driven per-song theme switches right after a song change!
+    // Only another mod (`origin.kind === 'mod'`) bypasses the grace window.
+    if (origin?.kind === 'mod') {
+      current.userOverrodeIntensity = true;
+      emit();
+      return;
+    }
+    if (performance.now() - current.startedAt < userChangeGraceMs) return;
     current.userOverrodeIntensity = true;
     emit();
+  };
+
+  const onThemeChanged = (theme) => {
+    lastTheme = { theme, at: performance.now() };
+    const wasReady = themeReady;
+    themeReady = true;
+    // [P1-2] First real theme arrived: capture user's true original intensity into lazy snapshot, then apply deferred intensity!
+    if (!wasReady && pendingIntensity && current?.key === pendingIntensity.key && !current.userOverrodeIntensity && settings().adjustIntensity !== false) {
+      const deferred = pendingIntensity;
+      pendingIntensity = null;
+      const realInitial = VALID_INTENSITIES.includes(theme?.animationIntensity)
+        ? theme.animationIntensity
+        : host.getAnimationIntensity();
+      (async () => {
+        await host.ensureLazySnapshot(store, { intensity: true, initialIntensity: realInitial });
+        if (current?.key === deferred.key && !current.userOverrodeIntensity) {
+          host.setAnimationIntensity(deferred.value);
+          emit();
+        }
+      })().catch(() => {});
+    }
   };
 
   const importPastChoices = async () => {
@@ -4694,9 +5040,16 @@ const createDirector = ({
     } else {
       const entry = await store.getSong(current.key);
       if (entry?.d || entry?.u) {
-        const routed = routeRememberedSong(entry, syncCatalogModes());
+        current.brief = entry.b ?? current.brief;
+        current.audioFp = entry.a ?? current.audioFp;
+        current.ranked = rankForPanel(current.brief, current.audioFp, current.priorRecent);
+        // [P1-5] Route against `current.priorRecent` so clicking `decideNow` never self-collides!
+        const routed = routeRememberedSong(entry, syncCatalogModes(), current.priorRecent);
         if (routed) {
           current.decision = routed.plan;
+          current.decidedBy = routed.decidedBy;
+          current.antiRepeatSwapped = routed.swapped;
+          current.primaryMode = routed.primaryMode ?? routed.plan.mode;
           await applyWhenSafe(generation, current, routed.plan, routed.phase);
           return '已套用记住的选择';
         }
@@ -4715,7 +5068,6 @@ const createDirector = ({
     const from = aiPickOf(target);
     const prevMode = host.getMode();
 
-    // Cancel any pending gap-wait, in-flight decision, or earlier manual tune immediately!
     applyToken += 1;
     decideAbort?.abort();
     manualTuneAbort?.abort();
@@ -4724,16 +5076,16 @@ const createDirector = ({
     const controller = new AbortController();
     manualTuneAbort = controller;
 
-    // Immediate synchronous mode switch (zero busy gating!)
     host.setMode(mode);
     clearTimeout(settleTimer);
     settleTimer = null;
     target.userOverrodeMode = true;
     target.userMode = mode;
     target.tasteRecorded = mode;
+    target.antiRepeatSwapped = false;
     setPhase(target, 'user', `你换成了 ${nameOf(mode)}`);
 
-    recentModes = await store.pushRecentMode(mode).catch(() => recentModes);
+    await recordSongRecentMode(target, mode);
     if (settings().remember) await store.saveUserChoice(target.key, mode).catch(() => {});
     if (from && from !== mode) await remember(target, 'switch', { from, to: mode });
     prepareNext();
@@ -4750,9 +5102,21 @@ const createDirector = ({
     if (!current?.key) return '现在没有在播放的歌';
     const nextLocked = !current.locked;
     const entry = await store.getSong(current.key);
-    if (nextLocked && !entry?.u && !entry?.d) {
-      const curMode = current.userMode ?? current.decision?.mode ?? host.getMode();
-      if (curMode) await store.saveUserChoice(current.key, curMode);
+    if (nextLocked) {
+      // [P2-2] What-You-See-Is-What-You-Lock: when locking during an anti-repeat temporary swap,
+      // promote the mode currently displayed on screen to the song's preferred choice!
+      if (current.antiRepeatSwapped && current.decision?.mode) {
+        await store.saveUserChoice(current.key, current.decision.mode, {
+          params: current.decision.params,
+          fx: current.decision.fx,
+          intensity: current.decision.intensity,
+        });
+        current.antiRepeatSwapped = false;
+        current.primaryMode = current.decision.mode;
+      } else if (!entry?.u && !entry?.d) {
+        const curMode = current.userMode ?? current.decision?.mode ?? host.getMode();
+        if (curMode) await store.saveUserChoice(current.key, curMode);
+      }
     }
     await store.setLocked(current.key, nextLocked);
     current.locked = nextLocked;
@@ -4804,7 +5168,7 @@ const createDirector = ({
 
     const saved = await store.saveCasting({ ...cur, prefs: nextPrefs });
     catalog.setCasting(saved);
-    if (current?.brief) current.ranked = rankForPanel(current.brief, current.audioFp);
+    if (current?.brief) current.ranked = rankForPanel(current.brief, current.audioFp, current.priorRecent);
     emit();
     return '已更新选角偏好';
   };
@@ -4813,7 +5177,7 @@ const createDirector = ({
     const cur = await store.getCasting();
     const saved = await store.saveCasting({ ...cur, strategy });
     catalog.setCasting(saved);
-    if (current?.brief) current.ranked = rankForPanel(current.brief, current.audioFp);
+    if (current?.brief) current.ranked = rankForPanel(current.brief, current.audioFp, current.priorRecent);
     emit();
     return '已切换选角倾向';
   };
@@ -4830,7 +5194,7 @@ const createDirector = ({
     taste = normalizeTaste(await store.getTaste());
     await catalog.init();
     recentModes = await store.getRecentModes();
-    if (current?.brief) current.ranked = rankForPanel(current.brief, current.audioFp);
+    if (current?.brief) current.ranked = rankForPanel(current.brief, current.audioFp, current.priorRecent);
     emit();
     return `导入完成：补入 ${res.addedSongs} 首歌记忆`
       + (res.mergedTaste ? `、${res.mergedTaste} 条口味` : '')
@@ -4842,14 +5206,15 @@ const createDirector = ({
     const saved = await store.getSnapshot();
     if (!saved) return '还没有改动过你的设置';
     applyToken += 1;
-    await host.restore(saved);
-    await store.clearSnapshot();
+    pendingIntensity = null;
+    const ok = await host.restore(saved);
+    if (ok) await store.clearSnapshot();
     if (current) {
       current.userOverrodeMode = true;
       current.userOverrodeIntensity = true;
     }
     emit();
-    return '已恢复原来的模式、参数与动效强度';
+    return ok ? '已恢复原来的模式、参数与动效强度' : '部分设置因宿主限流暂未恢复，请稍后再点一次恢复';
   };
 
   const getAudioBadgeState = () => {
@@ -4864,8 +5229,11 @@ const createDirector = ({
     disposed = true;
     generation += 1;
     applyToken += 1;
+    manualTuneEpoch += 1;
+    pendingIntensity = null;
     decideAbort?.abort();
     manualTuneAbort?.abort();
+    prepareAbort?.abort();
     clearTimeout(prepareTimer);
     clearTimeout(settleTimer);
   };
@@ -4896,7 +5264,7 @@ const createDirector = ({
     dispose: stop,
     onSongChanged: (song) => onSong(song).catch((error) => log?.warn?.('换歌处理出错', { message: String(error?.message ?? error) })),
     onLyricsLoaded: (song, lines) => { lastLyrics = { key: songKeyOf(song), lines: lines ?? [] }; },
-    onThemeChanged: (theme) => { lastTheme = { theme, at: performance.now() }; },
+    onThemeChanged,
     onModeChanged,
     onAnimationIntensityChanged,
     onQueueChanged: () => prepareNext(),
@@ -5201,7 +5569,16 @@ const mountPanel = (container, ctx, arg3, arg4 = null) => {
   let pointerGuardTimer = null;
   let deferredRender = false;
   let lastSignature = '';
+  let lastCastingSignature = '';
   let expandedNoteModeId = null;
+
+  const getActiveElement = () => container?.getRootNode?.()?.activeElement ?? doc?.activeElement ?? null;
+  const computeCastingSignature = (state) => JSON.stringify({
+    dm: Boolean(state?.describingMods),
+    cs: state?.casting,
+    md: (state?.modes ?? []).map((m) => [m.id, m.label, m.source, m.status, m.note, m.pace, m.valence]),
+    noteId: expandedNoteModeId,
+  });
 
   const button = (label, run, cls = '') => {
     const node = el('button', label, cls);
@@ -5255,7 +5632,6 @@ const mountPanel = (container, ctx, arg3, arg4 = null) => {
   };
 
   const renderCastingRoom = (state) => {
-    if (doc.activeElement && castingBody.contains?.(doc.activeElement)) return;
     castingBody.replaceChildren();
     const modes = state.modes ?? [];
     const strategy = state.casting?.strategy ?? 'balanced';
@@ -5296,7 +5672,7 @@ const mountPanel = (container, ctx, arg3, arg4 = null) => {
       noteToggle.type = 'button';
       noteToggle.addEventListener('click', () => {
         expandedNoteModeId = expandedNoteModeId === mode.id ? null : mode.id;
-        lastSignature = '';
+        lastCastingSignature = '';
         flushRender();
       });
       ctrlWrap.append(seg, noteToggle);
@@ -5407,9 +5783,9 @@ const mountPanel = (container, ctx, arg3, arg4 = null) => {
     const evalRun = evaluator && values.devTools ? evaluator.getRun() : null;
     const sig = computeRenderSignature(state, {
       tasteCount,
-      noteId: expandedNoteModeId,
       evalDone: evalRun ? `${evalRun.running}:${evalRun.done}` : '',
     });
+    const castingSig = computeCastingSignature(state);
 
     const isTransient = TRANSIENT_PHASES.has(state.current?.phase)
       || TRANSIENT_PHASES.has(state.next?.phase)
@@ -5417,12 +5793,15 @@ const mountPanel = (container, ctx, arg3, arg4 = null) => {
       || Boolean(evalRun?.running);
     syncSharedPoller(flushRender, isTransient);
 
-    if (sig === lastSignature) return;
-    lastSignature = sig;
+    const mainChanged = sig !== lastSignature;
+    const castingChanged = castingSig !== lastCastingSignature;
+    if (!mainChanged && !castingChanged) return;
 
     const { current, next, totals, beat, intensity, modes = [] } = state;
     const modeName = (id) => labelForMode(id, modes);
-    view.replaceChildren();
+    if (mainChanged) {
+      lastSignature = sig;
+      view.replaceChildren();
 
     if (['no-config', 'no-key'].includes(current?.phase) || (!values.model && !values.baseUrl && values.provider === 'custom')) {
       const guide = el('div', '', 'guide');
@@ -5582,10 +5961,28 @@ const mountPanel = (container, ctx, arg3, arg4 = null) => {
     }
 
     view.append(el('div', `累计：${totals?.calls ?? 0} 次调用，输入 ${totals?.input ?? 0} / 输出 ${totals?.output ?? 0} token${money(totals?.cost ?? 0)}`, 'muted'));
-    renderCastingRoom(state);
     renderTaste(values, modes);
     renderEval(values, modes);
+    }
+
+    if (castingChanged) {
+      const activeEl = getActiveElement();
+      if (!activeEl || !castingBody.contains?.(activeEl)) {
+        lastCastingSignature = castingSig;
+        renderCastingRoom(state);
+      }
+    }
   };
+
+  castingBody.addEventListener('focusout', () => {
+    setTimeout(() => {
+      if (disposed) return;
+      const activeEl = getActiveElement();
+      if (!activeEl || !castingBody.contains?.(activeEl)) {
+        flushRender();
+      }
+    }, 0);
+  });
 
   const releasePointerHold = () => {
     if (pointerGuardTimer) {
@@ -5706,7 +6103,9 @@ const SETTINGS = [
 
 export default async function activate(folium) {
   if (!isHostSupported(folium)) {
-    folium.ui?.toast?.('AI 歌词动画导演 Plus 2.0 需要 Folia 0.8.0（Folium 2 / 1.8+）或更新版本', { type: 'error' });
+    try {
+      folium.ui?.toast?.('AI 歌词动画导演 Plus 2.0 需要 Folia 0.8.0（Folium 2 / 1.8+）或更新版本', { type: 'error' });
+    } catch {}
     return undefined;
   }
 

@@ -216,7 +216,16 @@ export const mountPanel = (container, ctx, arg3, arg4 = null) => {
   let pointerGuardTimer = null;
   let deferredRender = false;
   let lastSignature = '';
+  let lastCastingSignature = '';
   let expandedNoteModeId = null;
+
+  const getActiveElement = () => container?.getRootNode?.()?.activeElement ?? doc?.activeElement ?? null;
+  const computeCastingSignature = (state) => JSON.stringify({
+    dm: Boolean(state?.describingMods),
+    cs: state?.casting,
+    md: (state?.modes ?? []).map((m) => [m.id, m.label, m.source, m.status, m.note, m.pace, m.valence]),
+    noteId: expandedNoteModeId,
+  });
 
   const button = (label, run, cls = '') => {
     const node = el('button', label, cls);
@@ -270,7 +279,6 @@ export const mountPanel = (container, ctx, arg3, arg4 = null) => {
   };
 
   const renderCastingRoom = (state) => {
-    if (doc.activeElement && castingBody.contains?.(doc.activeElement)) return;
     castingBody.replaceChildren();
     const modes = state.modes ?? [];
     const strategy = state.casting?.strategy ?? 'balanced';
@@ -311,7 +319,7 @@ export const mountPanel = (container, ctx, arg3, arg4 = null) => {
       noteToggle.type = 'button';
       noteToggle.addEventListener('click', () => {
         expandedNoteModeId = expandedNoteModeId === mode.id ? null : mode.id;
-        lastSignature = '';
+        lastCastingSignature = '';
         flushRender();
       });
       ctrlWrap.append(seg, noteToggle);
@@ -422,9 +430,9 @@ export const mountPanel = (container, ctx, arg3, arg4 = null) => {
     const evalRun = evaluator && values.devTools ? evaluator.getRun() : null;
     const sig = computeRenderSignature(state, {
       tasteCount,
-      noteId: expandedNoteModeId,
       evalDone: evalRun ? `${evalRun.running}:${evalRun.done}` : '',
     });
+    const castingSig = computeCastingSignature(state);
 
     const isTransient = TRANSIENT_PHASES.has(state.current?.phase)
       || TRANSIENT_PHASES.has(state.next?.phase)
@@ -432,12 +440,15 @@ export const mountPanel = (container, ctx, arg3, arg4 = null) => {
       || Boolean(evalRun?.running);
     syncSharedPoller(flushRender, isTransient);
 
-    if (sig === lastSignature) return;
-    lastSignature = sig;
+    const mainChanged = sig !== lastSignature;
+    const castingChanged = castingSig !== lastCastingSignature;
+    if (!mainChanged && !castingChanged) return;
 
     const { current, next, totals, beat, intensity, modes = [] } = state;
     const modeName = (id) => labelForMode(id, modes);
-    view.replaceChildren();
+    if (mainChanged) {
+      lastSignature = sig;
+      view.replaceChildren();
 
     if (['no-config', 'no-key'].includes(current?.phase) || (!values.model && !values.baseUrl && values.provider === 'custom')) {
       const guide = el('div', '', 'guide');
@@ -597,10 +608,28 @@ export const mountPanel = (container, ctx, arg3, arg4 = null) => {
     }
 
     view.append(el('div', `累计：${totals?.calls ?? 0} 次调用，输入 ${totals?.input ?? 0} / 输出 ${totals?.output ?? 0} token${money(totals?.cost ?? 0)}`, 'muted'));
-    renderCastingRoom(state);
     renderTaste(values, modes);
     renderEval(values, modes);
+    }
+
+    if (castingChanged) {
+      const activeEl = getActiveElement();
+      if (!activeEl || !castingBody.contains?.(activeEl)) {
+        lastCastingSignature = castingSig;
+        renderCastingRoom(state);
+      }
+    }
   };
+
+  castingBody.addEventListener('focusout', () => {
+    setTimeout(() => {
+      if (disposed) return;
+      const activeEl = getActiveElement();
+      if (!activeEl || !castingBody.contains?.(activeEl)) {
+        flushRender();
+      }
+    }, 0);
+  });
 
   const releasePointerHold = () => {
     if (pointerGuardTimer) {

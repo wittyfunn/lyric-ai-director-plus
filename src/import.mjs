@@ -11,6 +11,7 @@ import { addFeedback, normalizeTaste } from './taste.mjs';
 
 const SONG_KEY_PREFIX = 'song:';
 const DECISION_KEY_PREFIX = 'decisions:';
+export const MAX_IMPORT_BYTES = 10 * 1024 * 1024; // 10 MB safety ceiling
 
 const safeJsonParse = (value) => {
   if (typeof value !== 'string') return value;
@@ -132,8 +133,16 @@ const pickViaDomInput = () => new Promise((resolve) => {
       finish({ ok: false, reason: 'cancelled' });
       return;
     }
+    if (Number(file.size) > MAX_IMPORT_BYTES) {
+      finish({ ok: false, reason: '文件超过 10 MB 上限，无法导入' });
+      return;
+    }
     try {
       const raw = await file.text();
+      if (raw.length > MAX_IMPORT_BYTES) {
+        finish({ ok: false, reason: '文件超过 10 MB 上限，无法导入' });
+        return;
+      }
       finish({ ok: true, raw, name: file.name });
     } catch (error) {
       finish({ ok: false, reason: String(error?.message ?? error) });
@@ -150,14 +159,24 @@ export const pickAndReadLegacyFile = async (folium) => {
     try {
       const picked = await folium.ui.pickFile({ accept: 'any' });
       if (!picked) return { ok: false, reason: 'cancelled' };
+      if (Number(picked.size) > MAX_IMPORT_BYTES) {
+        return { ok: false, reason: '文件超过 10 MB 上限，无法导入' };
+      }
       if (typeof globalThis.fetch === 'function' && picked.url) {
         const res = await globalThis.fetch(picked.url);
+        if (!res?.ok) return { ok: false, reason: `读取文件失败（HTTP ${res?.status ?? 'error'}）` };
+        const headerLen = Number(res.headers?.get?.('content-length') ?? 0);
+        if (headerLen > MAX_IMPORT_BYTES) return { ok: false, reason: '文件超过 10 MB 上限，无法导入' };
         const raw = await res.text();
+        if (raw.length > MAX_IMPORT_BYTES) return { ok: false, reason: '文件超过 10 MB 上限，无法导入' };
         return { ok: true, raw, name: picked.name ?? '' };
       }
       if (typeof folium?.net?.fetch === 'function' && picked.url) {
         const res = await folium.net.fetch(picked.url, { method: 'GET' });
-        return { ok: true, raw: res.text(), name: picked.name ?? '' };
+        if (!res?.ok) return { ok: false, reason: `读取文件失败（HTTP ${res?.status ?? 'error'}）` };
+        const raw = res.text();
+        if (raw.length > MAX_IMPORT_BYTES) return { ok: false, reason: '文件超过 10 MB 上限，无法导入' };
+        return { ok: true, raw, name: picked.name ?? '' };
       }
       return { ok: false, reason: 'no-fetch' };
     } catch (error) {

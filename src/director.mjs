@@ -2,9 +2,12 @@
 //   - Line-boundary `isSafeMoment` + 8s forced timeout fallback + `applyToken`
 //     decoupled from global `busy` (waiting for a gap never blocks buttons or prefetch).
 //   - Minimalist 3-state remembered-song anti-repeat routing (`locked` / preferred /
-//     0-cost slide to `altMode + altParams` or snapshot-reset local substitute).
-//   - Independent dimension yielding (`userOverrodeMode` vs `userOverrodeIntensity`).
-//   - Instant non-blocking `chooseMode` with `manualTuneEpoch` + `AbortController`.
+//     0-cost slide to guarded `altMode + altParams` or snapshot-reset local substitute),
+//     isolated per song via `current.priorRecent`.
+//   - Independent dimension yielding (`userOverrodeMode` vs `userOverrodeIntensity`)
+//     with startup grace-period protection and first-theme deferred intensity write.
+//   - Instant non-blocking `chooseMode` with `manualTuneEpoch` + `AbortController`,
+//     plus WYSIWYL locking on anti-repeat swaps.
 //   - Dual-layer audio perception (`folium.analysis` + `stageLayers` probe + post-listen `recal`).
 //   - Silent background batch recognition of unknown third-party mods (`describeMods`).
 
@@ -26,16 +29,10 @@ const DEFAULT_SETTLE_MS = 8000;
 const SAFE_POLL_MS = 120;
 const CACHED_PRICE_RATIO = 0.1;
 const DESCRIBE_BATCH_SIZE = 15;
+const VALID_INTENSITIES = ['calm', 'normal', 'chaotic'];
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/**
- * Line-boundary safe switch window:
- *   - Untimed / instrumental tracks -> always safe.
- *   - >= 0.3s before the first sung line, or >= the end of the last sung line -> safe.
- *   - Any boundary window from `line[i].endTime` up to `line[i+1].startTime + 0.35s` -> safe.
- *   - Middle of a sung line -> wait for next line boundary (up to 8s timeout).
- */
 export const isSafeMoment = (lines, pos) => {
   const timed = (Array.isArray(lines) ? lines : [])
     .filter((line) => Number.isFinite(line?.startTime) && Number.isFinite(line?.endTime))
@@ -50,7 +47,7 @@ export const isSafeMoment = (lines, pos) => {
 };
 
 const clampIntensityByAxes = (intensity, songAxes) => {
-  let val = ['calm', 'normal', 'chaotic'].includes(intensity) ? intensity : 'normal';
+  let val = VALID_INTENSITIES.includes(intensity) ? intensity : 'normal';
   if ((songAxes.pace === 'static' || songAxes.valence === 'melancholic') && songAxes.pace !== 'dynamic' && val === 'chaotic') {
     val = 'normal';
   }
@@ -81,7 +78,10 @@ export const createDirector = ({
   let manualTuneEpoch = 0;
   let manualTuneAbort = null;
   let decideAbort = null;
+  let prepareAbort = null;
   let disposed = false;
+  let themeReady = false;
+  let pendingIntensity = null; // { key, value }
 
   let current = null;
   let next = null;
@@ -94,6 +94,14 @@ export const createDirector = ({
   let taste = emptyTaste();
   let settleTimer = null;
   let prepareTimer = null;
+
+  const safeToast = (msg, opts) => {
+    try {
+      folium.ui?.toast?.(msg, opts);
+    } catch {
+      // UI may not be mounted during early startup window.
+    }
+  };
 
   const emit = () => {
     try {
@@ -117,16 +125,38 @@ export const createDirector = ({
     if (target === current || target === next) emit();
   };
 
+  const shouldFlagRecalibrate = (brief, decision, fp) => {
+    if (!fp) return false;
+    const briefPace = brief ? inferSongAxes(brief, null).pace : null;
+    if (briefPace && detectContradiction(briefPace, fp)) return true;
+    // [P1-4] Catch `medium` brief songs ("丧词炸曲") that picked a static mode or calm intensity when real audio is dynamic!
+    if (fp.ph === 'd' && decision?.mode) {
+      const pickedProfile = catalog.profileOf(decision.mode);
+      if (pickedProfile?.pace === 'static' || decision.intensity === 'calm') return true;
+    }
+    return false;
+  };
+
   const probe = audioProbe ?? createAudioProbe({
     enabled: () => settings().audioProbe !== false,
+    onCollectingStart: () => emit(),
     onFingerprintReady: (songKey, fp) => {
       (async () => {
-        await store.saveAudio(songKey, fp);
-        const entry = await store.getSong(songKey);
-        const briefPace = entry?.b ? inferSongAxes(entry.b, null).pace : null;
-        if (briefPace && detectContradiction(briefPace, fp)) {
+        const values = settings();
+        const isCurrentInstrumental = current?.key === songKey && current?.instrumental;
+        const existing = await store.getSong(songKey);
+        const hasPersistedSong = Boolean(existing?.b || existing?.d || existing?.u);
+
+        // [P1-6] Never create permanent orphan `song:*` records for instrumental tracks or when `remember` is turned off.
+        if (!isCurrentInstrumental && (values.remember || hasPersistedSong)) {
+          await store.saveAudio(songKey, fp, { allowCreate: Boolean(values.remember) });
+          const freshEntry = await store.getSong(songKey);
+          const activeBrief = freshEntry?.b ?? (current?.key === songKey ? current?.brief : null);
+          const activeDecision = freshEntry?.u ?? freshEntry?.d ?? (current?.key === songKey ? current?.decision : null);
           const alreadyCalibrated = current?.key === songKey && current?.usedRealAudio;
-          if (!alreadyCalibrated) await store.setRecalibrate(songKey, true);
+          if (!alreadyCalibrated && shouldFlagRecalibrate(activeBrief, activeDecision, fp)) {
+            await store.setRecalibrate(songKey, true);
+          }
         }
         if (current?.key === songKey) {
           current.audioFp = fp;
@@ -145,6 +175,18 @@ export const createDirector = ({
   const nameOf = (modeId) => catalog.labelOf(modeId);
   const pureMusicDetector = () => (typeof folium?.lyrics?.isPureMusicText === 'function' ? (t) => folium.lyrics.isPureMusicText(t) : null);
   const beatFxOn = () => settings().beatFx !== false && ['on', 'cached'].includes(host.beatMode());
+
+  // [P1-5] Single-slot per-song recentModes update based on `target.priorRecent`
+  const recordSongRecentMode = async (target, modeId) => {
+    if (!modeId) return;
+    const base = Array.isArray(target?.priorRecent) ? target.priorRecent : recentModes;
+    const nextRecent = [modeId, ...base.filter((id) => id !== modeId)].slice(0, 4);
+    if (typeof store.setRecentModes === 'function') {
+      recentModes = await store.setRecentModes(nextRecent).catch(() => nextRecent);
+    } else {
+      recentModes = await store.pushRecentMode(modeId).catch(() => nextRecent);
+    }
+  };
 
   // ------------------------------------------------------------ accounting & LLM
 
@@ -227,7 +269,7 @@ export const createDirector = ({
         recognized += Object.keys(parsed).length;
         if (Object.keys(parsed).length > 0) await catalog.saveGeneratedProfiles(parsed);
       }
-      if (current?.brief) current.ranked = rankForPanel(current.brief, current.audioFp);
+      if (current?.brief) current.ranked = rankForPanel(current.brief, current.audioFp, current.priorRecent);
       return `已认识 ${recognized} 个新模组`;
     } catch (error) {
       if (!silent) throw error;
@@ -291,14 +333,14 @@ export const createDirector = ({
 
   const aiPickOf = (target) => (target?.decision && !['user-memory'].includes(target.decidedBy) ? target.decision.mode : null);
 
-  const rankForPanel = (brief, audioFp = null) => {
+  const rankForPanel = (brief, audioFp = null, recentBaseline = null) => {
     if (!brief) return null;
     const modes = syncCatalogModes();
     const bias = settings().learnTaste && taste.items.length > 0 ? tasteBias(taste, briefPrint(brief)) : {};
     return rankModes(brief, modes, {
       profileOf: catalog.profileOf,
       isModMode: catalog.isModMode,
-      recentModes,
+      recentModes: Array.isArray(recentBaseline) ? recentBaseline : (current?.priorRecent ?? recentModes),
       tasteBiasMap: bias,
       casting: catalog.getCasting(),
       audioFp,
@@ -320,15 +362,16 @@ export const createDirector = ({
     const intensityVal = plan.intensity ?? plan.animationIntensity ?? null;
     const willWriteIntensity = values.adjustIntensity !== false
       && !target?.userOverrodeIntensity
-      && ['calm', 'normal', 'chaotic'].includes(intensityVal)
+      && VALID_INTENSITIES.includes(intensityVal)
       && host.capabilities().animationIntensity;
 
+    // [P1-2] Do not write pre-theme default intensity into snapshot before confirming main-context readiness!
     await host.ensureLazySnapshot(store, {
       mode: willWriteMode || Boolean(initialMode),
       initialMode,
       tuningMode: willWriteParams ? plan.mode : null,
       fxIds: willWriteFx ? Object.keys(fxRaw) : [],
-      intensity: willWriteIntensity,
+      intensity: willWriteIntensity && themeReady,
     });
 
     const switched = willWriteMode ? host.setMode(plan.mode) : false;
@@ -353,10 +396,22 @@ export const createDirector = ({
 
     let intensityApplied = false;
     if (willWriteIntensity) {
-      intensityApplied = host.setAnimationIntensity(intensityVal);
+      const preIntensity = host.getAnimationIntensity();
+      const res = host.setAnimationIntensity(intensityVal);
+      if (res && typeof res === 'object' && res.deferred) {
+        // Defer snapshot & intensity write until first real `theme.changed` arrives!
+        pendingIntensity = { key: target?.key ?? null, value: intensityVal };
+      } else {
+        themeReady = true;
+        pendingIntensity = null;
+        if (res === true) {
+          intensityApplied = true;
+          await host.ensureLazySnapshot(store, { intensity: true, initialIntensity: preIntensity });
+        }
+      }
     }
 
-    recentModes = await store.pushRecentMode(plan.mode).catch(() => recentModes);
+    await recordSongRecentMode(target, plan.mode);
     return { switched, written, notes, fx, intensityApplied };
   };
 
@@ -486,11 +541,12 @@ export const createDirector = ({
     rebrief = false,
     recalibrate = false,
     persist = true,
-    recent = recentModes,
+    recent = null,
     avoid = null,
     signal = null,
   }) => {
     const values = settings();
+    const recentList = Array.isArray(recent) ? recent : (job?.priorRecent ?? recentModes);
     const hostAudio = values.audioProbe !== false ? await readHostAnalysis(folium, song) : null;
     const audioFp = hostAudio ?? entry?.a ?? null;
     const audioSummary = hostAudio?.summary ?? summarizeAudioFingerprint(audioFp);
@@ -525,7 +581,7 @@ export const createDirector = ({
     const rankRes = rankModes(brief, liveModes, {
       profileOf: catalog.profileOf,
       isModMode: catalog.isModMode,
-      recentModes: recent,
+      recentModes: recentList,
       tasteBiasMap: useTaste ? tasteBias(taste, print) : {},
       casting,
       audioFp,
@@ -538,7 +594,7 @@ export const createDirector = ({
     const examples = useTaste ? similarExamples(taste, print, key) : [];
     job.tasteUsed = examples.length;
 
-    const topCandidates = pickTopCandidates(ranked, recent, 4).map((item) => ({
+    const topCandidates = pickTopCandidates(ranked, recentList, 4).map((item) => ({
       ...item,
       modeInfo: liveMap.get(item.id) ?? null,
     }));
@@ -578,7 +634,7 @@ export const createDirector = ({
         title: song?.title ?? '',
         artist: song?.artist ?? '',
         previous: force || recalibrate ? null : (entry?.d ?? null),
-        recentModes: recent.filter((id) => liveMap.has(id)),
+        recentModes: recentList.filter((id) => liveMap.has(id)),
         userHint: values.userHint,
         effects,
         taste: useTaste ? { summary: summaryText(), examples: examples.map((item) => describeItem(item, nameOf)) } : null,
@@ -617,11 +673,134 @@ export const createDirector = ({
     if (persist && values.remember && !job.instrumental) {
       await store.saveDecision(key, decision);
       if (entry?.recal) await store.setRecalibrate(key, false);
+      // [P1-4] If audio fingerprint landed during a slow >45s LLM call, re-check contradiction right after saving!
+      if (!job.usedRealAudio) {
+        const latestEntry = await store.getSong(key);
+        if (latestEntry?.a && shouldFlagRecalibrate(brief, decision, latestEntry.a)) {
+          await store.setRecalibrate(key, true);
+        }
+      }
+    } else if (job.instrumental && typeof store.deleteSong === 'function') {
+      // [P1-6] Clean up any audio-only entry written before discovering the song had no lyrics.
+      const latestEntry = await store.getSong(key);
+      if (latestEntry && !latestEntry.b && !latestEntry.d && !latestEntry.u) {
+        await store.deleteSong(key);
+      }
     }
     return decision;
   };
 
-  // ------------------------------------------------------------ active song & next song
+  // ------------------------------------------------------------ remembered-song routing (full guardrail check)
+
+  /** Minimalist 3-state remembered-song playback router (`locked` / `remembered` / `anti-repeat`). */
+  const routeRememberedSong = (entry, liveModes, priorRecent = recentModes) => {
+    const liveMap = new Map(liveModes.map((m) => [m.id, m]));
+    const casting = catalog.getCasting();
+    const castingPrefs = casting.prefs ?? {};
+    const isUsable = (id, ignoreBan = false) => Boolean(id && liveMap.has(id) && (ignoreBan || castingPrefs[id]?.status !== 'ban'));
+
+    const locked = Boolean(entry.locked);
+    const base = entry.u
+      ? {
+        mode: entry.u.mode,
+        params: entry.u.params ?? {},
+        fx: entry.u.fx ?? {},
+        intensity: entry.u.intensity ?? entry.d?.intensity ?? 'normal',
+        altMode: entry.d?.altMode ?? (entry.d?.mode && entry.d.mode !== entry.u.mode ? entry.d.mode : null),
+        altParams: entry.d?.altMode ? (entry.d?.altParams ?? {}) : (entry.d?.mode !== entry.u.mode ? (entry.d?.params ?? {}) : {}),
+        reason: '你之前选定的模式',
+        confidence: 1,
+      }
+      : entry.d;
+
+    if (!base?.mode || !isUsable(base.mode, locked)) return null;
+
+    // State 1: Locked -> always play preferred mode, even if colliding
+    if (locked) {
+      return { plan: base, phase: 'locked', decidedBy: 'locked', swapped: false };
+    }
+
+    const lastPlayed = priorRecent?.[0] ?? null;
+    // State 2: Unlocked and no collision with previous song
+    if (!lastPlayed || base.mode !== lastPlayed) {
+      return {
+        plan: base,
+        phase: 'remembered',
+        decidedBy: entry.u ? 'user-memory' : 'memory',
+        swapped: false,
+      };
+    }
+
+    // State 3: Unlocked and colliding with previous song -> 0-cost slide with full hard-guardrail validation ([P1-3])!
+    let rankedList = null;
+    let guardedIds = null;
+    if (entry.b) {
+      const bias = settings().learnTaste && taste.items.length > 0 ? tasteBias(taste, briefPrint(entry.b)) : {};
+      rankedList = rankModes(entry.b, liveModes, {
+        profileOf: catalog.profileOf,
+        isModMode: catalog.isModMode,
+        recentModes: priorRecent,
+        tasteBiasMap: bias,
+        casting,
+        audioFp: entry.a ?? null,
+      }).ranked;
+      guardedIds = new Set(rankedList.map((r) => r.id));
+    }
+
+    const altAllowedByGuard = !guardedIds || guardedIds.has(base.altMode);
+    if (base.altMode && base.altMode !== lastPlayed && base.altMode !== 'still' && isUsable(base.altMode, false) && altAllowedByGuard) {
+      const altInfo = liveMap.get(base.altMode);
+      return {
+        plan: {
+          mode: base.altMode,
+          params: sanitizeParams(base.altMode, base.altParams ?? {}, altInfo?.tuning ?? {}),
+          fx: {},
+          intensity: base.intensity,
+          reason: `防撞车，临时换了个同风格（原首选：${nameOf(base.mode)}）`,
+          confidence: base.confidence ?? 0.85,
+        },
+        phase: 'anti-repeat',
+        decidedBy: 'anti-repeat',
+        swapped: true,
+        primaryMode: base.mode,
+      };
+    }
+
+    let localCandidate = null;
+    if (rankedList) {
+      localCandidate = rankedList.find((r) => r.id !== lastPlayed && r.id !== 'still' && isUsable(r.id, false))
+        ?? rankedList.find((r) => r.id !== lastPlayed && isUsable(r.id, false));
+    } else {
+      // [P1-3] Brief-less legacy import fallback: exclude `still` and prefer conservative medium/neutral modes!
+      const usablePool = liveModes.filter((m) => m.id !== 'still' && m.id !== lastPlayed && isUsable(m.id, false));
+      localCandidate = usablePool.find((m) => {
+        const p = catalog.profileOf(m);
+        return p.pace === 'medium' && p.valence === 'neutral';
+      }) ?? usablePool.find((m) => catalog.profileOf(m).pace === 'medium') ?? usablePool[0] ?? null;
+    }
+
+    if (localCandidate) {
+      return {
+        plan: {
+          mode: localCandidate.id,
+          params: {},
+          resetFromSnapshot: true,
+          fx: {},
+          intensity: base.intensity,
+          reason: `防撞车，临时换了个同风格（原首选：${nameOf(base.mode)}）`,
+          confidence: base.confidence ?? 0.8,
+        },
+        phase: 'anti-repeat',
+        decidedBy: 'anti-repeat',
+        swapped: true,
+        primaryMode: base.mode,
+      };
+    }
+
+    return { plan: base, phase: 'remembered', decidedBy: 'memory', swapped: false };
+  };
+
+  // ------------------------------------------------------------ next-song prefetch
 
   const nextSong = () => {
     const playback = folium.playback;
@@ -659,7 +838,30 @@ export const createDirector = ({
       emit();
       return;
     }
-    if (next?.key === key && (next.promise || ['ready', 'remembered'].includes(next.phase))) return;
+
+    // [P1-5] Deduplicated recent list for prefetch, honoring `current.userMode`
+    const activeCurMode = current.userMode ?? current.decision?.mode ?? host.getMode();
+    const basePrior = Array.isArray(current.priorRecent) ? current.priorRecent : recentModes;
+    const prefetchRecent = [activeCurMode, ...basePrior.filter((id) => id !== activeCurMode)].filter(Boolean).slice(0, 4);
+
+    if (next?.key === key) {
+      if (next.promise || next.phase === 'remembered') return;
+      if (next.phase === 'ready') {
+        if (next.decision?.mode && next.decision.mode === activeCurMode) {
+          const savedNext = (await store.getSong(key)) ?? { b: next.brief, d: next.decision };
+          const rerouted = routeRememberedSong(savedNext, syncCatalogModes(), prefetchRecent);
+          if (rerouted) {
+            next.decision = rerouted.plan;
+            emit();
+          }
+        }
+        return;
+      }
+    }
+
+    prepareAbort?.abort();
+    const controller = new AbortController();
+    prepareAbort = controller;
 
     const job = {
       song,
@@ -672,8 +874,8 @@ export const createDirector = ({
     next = job;
     const entry = (await store.getSong(key)) ?? {};
     if ((entry.d || entry.u) && !entry.recal) {
-      const pref = entry.u ? { mode: entry.u.mode, params: entry.u.params ?? {}, fx: entry.u.fx ?? {}, reason: '你之前选定的模式' } : entry.d;
-      job.decision = pref;
+      const routed = routeRememberedSong(entry, syncCatalogModes(), prefetchRecent);
+      job.decision = routed?.plan ?? (entry.u ? { mode: entry.u.mode, params: entry.u.params ?? {}, fx: entry.u.fx ?? {}, reason: '你之前选定的模式' } : entry.d);
       setPhase(job, 'remembered', '已记住，切歌时自动防撞套用');
       return;
     }
@@ -689,6 +891,7 @@ export const createDirector = ({
           setPhase(job, 'skipped', error?.code === 'unsupported' ? '本地歌曲播放时再决定' : '暂未拿到歌词，播放时再决定');
           return;
         }
+        if (controller.signal.aborted) return;
         if (lyrics.isPureMusic || lyrics.lines.length === 0) {
           setPhase(job, 'skipped', '纯音乐或无歌词，播放时再决定');
           return;
@@ -703,11 +906,15 @@ export const createDirector = ({
         theme: null,
         entry,
         recalibrate: Boolean(entry.recal),
-        recent: [current?.decision?.mode, ...recentModes].filter(Boolean).slice(0, 4),
+        recent: prefetchRecent,
+        signal: controller.signal,
       });
-      setPhase(job, 'ready', '已提前准备好，切过去直接套用');
+      if (!controller.signal.aborted) {
+        setPhase(job, 'ready', '已提前准备好，切过去直接套用');
+      }
     })()
       .catch((error) => {
+        if (error?.name === 'AbortError' || error?.aborted || controller.signal.aborted) return;
         log?.warn?.('提前准备下一首失败', { message: String(error?.message ?? error) });
         setPhase(job, 'error', String(error?.message ?? error));
       })
@@ -742,6 +949,7 @@ export const createDirector = ({
         durationSeconds: folium.playback.getState().duration,
         theme: lastTheme.at >= target.startedAt ? lastTheme.theme : null,
         entry,
+        recent: target.priorRecent ?? recentModes,
         ...options,
         signal: controller.signal,
       });
@@ -760,7 +968,7 @@ export const createDirector = ({
         prepareNext();
         const applied = await applyWhenSafe(gen, target, decision, 'applied');
         if (applied && gen === generation && !target.userOverrodeMode) {
-          folium.ui?.toast?.(`AI 导演：${nameOf(decision.mode)}${decision.reason ? `——${decision.reason}` : ''}`);
+          safeToast(`AI 导演：${nameOf(decision.mode)}${decision.reason ? `——${decision.reason}` : ''}`);
         }
       })
       .catch((error) => {
@@ -770,92 +978,16 @@ export const createDirector = ({
       });
   };
 
-  /** Minimalist 3-state remembered-song playback router (`locked` / `remembered` / `anti-repeat`). */
-  const routeRememberedSong = (entry, liveModes) => {
-    const liveMap = new Map(liveModes.map((m) => [m.id, m]));
-    const castingPrefs = catalog.getCasting().prefs ?? {};
-    const isUsable = (id, ignoreBan = false) => Boolean(id && liveMap.has(id) && (ignoreBan || castingPrefs[id]?.status !== 'ban'));
-
-    const locked = Boolean(entry.locked);
-    const base = entry.u
-      ? {
-        mode: entry.u.mode,
-        params: entry.u.params ?? {},
-        fx: entry.u.fx ?? {},
-        intensity: entry.u.intensity ?? entry.d?.intensity ?? 'normal',
-        altMode: entry.d?.altMode ?? (entry.d?.mode && entry.d.mode !== entry.u.mode ? entry.d.mode : null),
-        altParams: entry.d?.altMode ? (entry.d?.altParams ?? {}) : (entry.d?.mode !== entry.u.mode ? (entry.d?.params ?? {}) : {}),
-        reason: '你之前选定的模式',
-        confidence: 1,
-      }
-      : entry.d;
-
-    if (!base?.mode || !isUsable(base.mode, locked)) return null;
-
-    // State 1: Locked -> always play preferred mode, even if colliding
-    if (locked) {
-      return { plan: base, phase: 'locked', decidedBy: 'locked', swapped: false };
-    }
-
-    const lastPlayed = recentModes[0] ?? null;
-    // State 2: Unlocked and no collision with just-played song
-    if (!lastPlayed || base.mode !== lastPlayed) {
-      return {
-        plan: base,
-        phase: 'remembered',
-        decidedBy: entry.u ? 'user-memory' : 'memory',
-        swapped: false,
-      };
-    }
-
-    // State 3: Unlocked and colliding with just-played mode -> 0-cost slide!
-    if (base.altMode && base.altMode !== lastPlayed && isUsable(base.altMode, false)) {
-      const altInfo = liveMap.get(base.altMode);
-      return {
-        plan: {
-          mode: base.altMode,
-          params: sanitizeParams(base.altMode, base.altParams ?? {}, altInfo?.tuning ?? {}),
-          fx: {},
-          intensity: base.intensity,
-          reason: `防撞车，临时换了个同风格（原首选：${nameOf(base.mode)}）`,
-          confidence: base.confidence ?? 0.85,
-        },
-        phase: 'anti-repeat',
-        decidedBy: 'anti-repeat',
-        swapped: true,
-        primaryMode: base.mode,
-      };
-    }
-
-    const localCandidate = (current?.ranked ?? []).find((r) => r.id !== lastPlayed && isUsable(r.id, false))
-      ?? liveModes.find((m) => m.id !== lastPlayed && isUsable(m.id, false));
-    if (localCandidate) {
-      return {
-        plan: {
-          mode: localCandidate.id,
-          params: {},
-          resetFromSnapshot: true,
-          fx: {},
-          intensity: base.intensity,
-          reason: `防撞车，临时换了个同风格（原首选：${nameOf(base.mode)}）`,
-          confidence: base.confidence ?? 0.8,
-        },
-        phase: 'anti-repeat',
-        decidedBy: 'anti-repeat',
-        swapped: true,
-        primaryMode: base.mode,
-      };
-    }
-
-    return { plan: base, phase: 'remembered', decidedBy: 'memory', swapped: false };
-  };
-
   // ------------------------------------------------------------ event handlers
 
   const onSong = async (song) => {
     if (settleTimer) settleSwitch(current).catch(() => {});
     decideAbort?.abort();
     manualTuneAbort?.abort();
+    prepareAbort?.abort();
+    prepareAbort = null;
+    manualTuneEpoch += 1;
+    pendingIntensity = null;
     generation += 1;
     applyToken += 1;
     const gen = generation;
@@ -875,6 +1007,7 @@ export const createDirector = ({
       audioFp: null,
       usedRealAudio: false,
       antiRepeatSwapped: false,
+      priorRecent: [],
     } : null;
 
     if (!current) {
@@ -887,6 +1020,7 @@ export const createDirector = ({
     }
 
     recentModes = await store.getRecentModes();
+    current.priorRecent = [...recentModes];
 
     if (next?.key === key && next.promise) {
       setPhase(current, 'waiting-prepare', '这首歌正在提前准备中，马上好');
@@ -900,7 +1034,7 @@ export const createDirector = ({
     current.brief = entry?.b ?? null;
     current.audioFp = entry?.a ?? null;
     current.locked = Boolean(entry?.locked);
-    current.ranked = rankForPanel(current.brief, current.audioFp);
+    current.ranked = rankForPanel(current.brief, current.audioFp, current.priorRecent);
 
     if (entry?.recal && entry?.b && settings().autoDecide) {
       setPhase(current, 'deciding', '上次听完发现节奏反差，正在自动校准舞台');
@@ -910,7 +1044,7 @@ export const createDirector = ({
 
     if ((entry?.u || entry?.d) && settings().remember) {
       const liveModes = syncCatalogModes();
-      const routed = routeRememberedSong(entry, liveModes);
+      const routed = routeRememberedSong(entry, liveModes, current.priorRecent);
       if (routed) {
         current.decision = routed.plan;
         current.decidedBy = routed.decidedBy;
@@ -943,7 +1077,7 @@ export const createDirector = ({
     current.userOverrodeMode = true;
     current.userMode = mode;
     applyToken += 1;
-    store.pushRecentMode(mode).then((list) => { recentModes = list; }).catch(() => {});
+    recordSongRecentMode(current, mode).catch(() => {});
     if (settings().remember) store.saveUserChoice(current.key, mode).catch(() => {});
     setPhase(current, 'user', `你手动换成了 ${nameOf(mode)}`);
     prepareNext();
@@ -954,10 +1088,37 @@ export const createDirector = ({
 
   const onAnimationIntensityChanged = (_intensity, origin) => {
     if (!current || host.isOwnWrite(origin)) return;
-    if (performance.now() - current.startedAt < userChangeGraceMs && origin?.kind !== 'user') return;
-    // Independent dimension yielding: only stops overwriting intensity on this song!
+    // [P1-1] Folia emits `origin.kind === 'user'` on host-driven per-song theme switches right after a song change!
+    // Only another mod (`origin.kind === 'mod'`) bypasses the grace window.
+    if (origin?.kind === 'mod') {
+      current.userOverrodeIntensity = true;
+      emit();
+      return;
+    }
+    if (performance.now() - current.startedAt < userChangeGraceMs) return;
     current.userOverrodeIntensity = true;
     emit();
+  };
+
+  const onThemeChanged = (theme) => {
+    lastTheme = { theme, at: performance.now() };
+    const wasReady = themeReady;
+    themeReady = true;
+    // [P1-2] First real theme arrived: capture user's true original intensity into lazy snapshot, then apply deferred intensity!
+    if (!wasReady && pendingIntensity && current?.key === pendingIntensity.key && !current.userOverrodeIntensity && settings().adjustIntensity !== false) {
+      const deferred = pendingIntensity;
+      pendingIntensity = null;
+      const realInitial = VALID_INTENSITIES.includes(theme?.animationIntensity)
+        ? theme.animationIntensity
+        : host.getAnimationIntensity();
+      (async () => {
+        await host.ensureLazySnapshot(store, { intensity: true, initialIntensity: realInitial });
+        if (current?.key === deferred.key && !current.userOverrodeIntensity) {
+          host.setAnimationIntensity(deferred.value);
+          emit();
+        }
+      })().catch(() => {});
+    }
   };
 
   const importPastChoices = async () => {
@@ -987,9 +1148,16 @@ export const createDirector = ({
     } else {
       const entry = await store.getSong(current.key);
       if (entry?.d || entry?.u) {
-        const routed = routeRememberedSong(entry, syncCatalogModes());
+        current.brief = entry.b ?? current.brief;
+        current.audioFp = entry.a ?? current.audioFp;
+        current.ranked = rankForPanel(current.brief, current.audioFp, current.priorRecent);
+        // [P1-5] Route against `current.priorRecent` so clicking `decideNow` never self-collides!
+        const routed = routeRememberedSong(entry, syncCatalogModes(), current.priorRecent);
         if (routed) {
           current.decision = routed.plan;
+          current.decidedBy = routed.decidedBy;
+          current.antiRepeatSwapped = routed.swapped;
+          current.primaryMode = routed.primaryMode ?? routed.plan.mode;
           await applyWhenSafe(generation, current, routed.plan, routed.phase);
           return '已套用记住的选择';
         }
@@ -1008,7 +1176,6 @@ export const createDirector = ({
     const from = aiPickOf(target);
     const prevMode = host.getMode();
 
-    // Cancel any pending gap-wait, in-flight decision, or earlier manual tune immediately!
     applyToken += 1;
     decideAbort?.abort();
     manualTuneAbort?.abort();
@@ -1017,16 +1184,16 @@ export const createDirector = ({
     const controller = new AbortController();
     manualTuneAbort = controller;
 
-    // Immediate synchronous mode switch (zero busy gating!)
     host.setMode(mode);
     clearTimeout(settleTimer);
     settleTimer = null;
     target.userOverrodeMode = true;
     target.userMode = mode;
     target.tasteRecorded = mode;
+    target.antiRepeatSwapped = false;
     setPhase(target, 'user', `你换成了 ${nameOf(mode)}`);
 
-    recentModes = await store.pushRecentMode(mode).catch(() => recentModes);
+    await recordSongRecentMode(target, mode);
     if (settings().remember) await store.saveUserChoice(target.key, mode).catch(() => {});
     if (from && from !== mode) await remember(target, 'switch', { from, to: mode });
     prepareNext();
@@ -1043,9 +1210,21 @@ export const createDirector = ({
     if (!current?.key) return '现在没有在播放的歌';
     const nextLocked = !current.locked;
     const entry = await store.getSong(current.key);
-    if (nextLocked && !entry?.u && !entry?.d) {
-      const curMode = current.userMode ?? current.decision?.mode ?? host.getMode();
-      if (curMode) await store.saveUserChoice(current.key, curMode);
+    if (nextLocked) {
+      // [P2-2] What-You-See-Is-What-You-Lock: when locking during an anti-repeat temporary swap,
+      // promote the mode currently displayed on screen to the song's preferred choice!
+      if (current.antiRepeatSwapped && current.decision?.mode) {
+        await store.saveUserChoice(current.key, current.decision.mode, {
+          params: current.decision.params,
+          fx: current.decision.fx,
+          intensity: current.decision.intensity,
+        });
+        current.antiRepeatSwapped = false;
+        current.primaryMode = current.decision.mode;
+      } else if (!entry?.u && !entry?.d) {
+        const curMode = current.userMode ?? current.decision?.mode ?? host.getMode();
+        if (curMode) await store.saveUserChoice(current.key, curMode);
+      }
     }
     await store.setLocked(current.key, nextLocked);
     current.locked = nextLocked;
@@ -1097,7 +1276,7 @@ export const createDirector = ({
 
     const saved = await store.saveCasting({ ...cur, prefs: nextPrefs });
     catalog.setCasting(saved);
-    if (current?.brief) current.ranked = rankForPanel(current.brief, current.audioFp);
+    if (current?.brief) current.ranked = rankForPanel(current.brief, current.audioFp, current.priorRecent);
     emit();
     return '已更新选角偏好';
   };
@@ -1106,7 +1285,7 @@ export const createDirector = ({
     const cur = await store.getCasting();
     const saved = await store.saveCasting({ ...cur, strategy });
     catalog.setCasting(saved);
-    if (current?.brief) current.ranked = rankForPanel(current.brief, current.audioFp);
+    if (current?.brief) current.ranked = rankForPanel(current.brief, current.audioFp, current.priorRecent);
     emit();
     return '已切换选角倾向';
   };
@@ -1123,7 +1302,7 @@ export const createDirector = ({
     taste = normalizeTaste(await store.getTaste());
     await catalog.init();
     recentModes = await store.getRecentModes();
-    if (current?.brief) current.ranked = rankForPanel(current.brief, current.audioFp);
+    if (current?.brief) current.ranked = rankForPanel(current.brief, current.audioFp, current.priorRecent);
     emit();
     return `导入完成：补入 ${res.addedSongs} 首歌记忆`
       + (res.mergedTaste ? `、${res.mergedTaste} 条口味` : '')
@@ -1135,14 +1314,15 @@ export const createDirector = ({
     const saved = await store.getSnapshot();
     if (!saved) return '还没有改动过你的设置';
     applyToken += 1;
-    await host.restore(saved);
-    await store.clearSnapshot();
+    pendingIntensity = null;
+    const ok = await host.restore(saved);
+    if (ok) await store.clearSnapshot();
     if (current) {
       current.userOverrodeMode = true;
       current.userOverrodeIntensity = true;
     }
     emit();
-    return '已恢复原来的模式、参数与动效强度';
+    return ok ? '已恢复原来的模式、参数与动效强度' : '部分设置因宿主限流暂未恢复，请稍后再点一次恢复';
   };
 
   const getAudioBadgeState = () => {
@@ -1157,8 +1337,11 @@ export const createDirector = ({
     disposed = true;
     generation += 1;
     applyToken += 1;
+    manualTuneEpoch += 1;
+    pendingIntensity = null;
     decideAbort?.abort();
     manualTuneAbort?.abort();
+    prepareAbort?.abort();
     clearTimeout(prepareTimer);
     clearTimeout(settleTimer);
   };
@@ -1189,7 +1372,7 @@ export const createDirector = ({
     dispose: stop,
     onSongChanged: (song) => onSong(song).catch((error) => log?.warn?.('换歌处理出错', { message: String(error?.message ?? error) })),
     onLyricsLoaded: (song, lines) => { lastLyrics = { key: songKeyOf(song), lines: lines ?? [] }; },
-    onThemeChanged: (theme) => { lastTheme = { theme, at: performance.now() }; },
+    onThemeChanged,
     onModeChanged,
     onAnimationIntensityChanged,
     onQueueChanged: () => prepareNext(),

@@ -1,7 +1,9 @@
 // Host adapter for Folium 2.x (backward-compatible with Folium >= 1.8).
-// Uses public `folium.visualizer` exclusively, passes dynamic `tuning` and `beatEffects` (with `parts`) schemas through, supports
-// Folium 2.1 `animationIntensity`, diffs every write to preserve rate-limit
-// budget, and records on-demand lazy snapshots before mutating any key.
+// Uses public `folium.visualizer` exclusively, passes dynamic `tuning` and
+// `beatEffects` (with `parts`) schemas through, supports Folium 2.1
+// `animationIntensity` (with startup main-context deferral), diffs every write
+// to preserve rate-limit budget, and records on-demand lazy snapshots with
+// rate-limit retry on `restore()`.
 
 import { EFFECT_DEFAULT, gatesFor, gateSatisfied, isInertValue, sanitizeParams, sanitizeEffects } from './params.mjs';
 
@@ -56,11 +58,16 @@ export const createHostAdapter = (folium) => {
 
   const setMode = (mode) => {
     const v = vis();
-    if (!v) throw new Error('需要 Folia 0.8.0+（Folium 2 / 1.8+）的 folium.visualizer');
-    if (v.getMode() === mode) return false;
-    const result = v.setMode(mode);
-    if (!result.ok) throw new Error(`切换模式失败：${refusal(result)}`);
-    return true;
+    if (!v) return false;
+    try {
+      if (v.getMode() === mode) return false;
+      const result = v.setMode(mode);
+      if (!result?.ok) return false;
+      return true;
+    } catch (error) {
+      folium?.log?.warn?.('切换模式失败', { mode, message: String(error?.message ?? error) });
+      return false;
+    }
   };
 
   const fitToHost = (schema, patch) => Object.fromEntries(
@@ -108,8 +115,13 @@ export const createHostAdapter = (folium) => {
     );
     if (Object.keys(diffed).length === 0) return { written: {}, notes };
 
-    const result = v.setTuning(mode, diffed);
-    if (!result.ok) return { written: {}, notes: [...notes, `参数没写进去：${refusal(result)}`] };
+    let result;
+    try {
+      result = v.setTuning(mode, diffed);
+    } catch (error) {
+      return { written: {}, notes: [...notes, `参数写入出错：${String(error?.message ?? error)}`] };
+    }
+    if (!result?.ok) return { written: {}, notes: [...notes, `参数没写进去：${refusal(result)}`] };
     const written = {};
     for (const key of Object.keys(diffed)) {
       if (key in (result.tuning ?? {})) written[key] = result.tuning[key];
@@ -180,8 +192,13 @@ export const createHostAdapter = (folium) => {
     }
 
     if (Object.keys(patch).length === 0) return {};
-    const result = v.setBeatEffects(patch);
-    if (!result.ok) return {};
+    let result;
+    try {
+      result = v.setBeatEffects(patch);
+    } catch {
+      return {};
+    }
+    if (!result?.ok) return {};
 
     const out = {};
     for (const effect of result.state?.effects ?? []) {
@@ -209,9 +226,17 @@ export const createHostAdapter = (folium) => {
     if (!v || getAnimationIntensity() === value) return false;
     try {
       const result = v.setAnimationIntensity(value);
-      if (!result.ok) return false;
+      if (!result?.ok) {
+        if (String(result?.reason ?? '').includes('visualizer-unavailable-in-main-context')) {
+          return { ok: false, deferred: true };
+        }
+        return false;
+      }
       return true;
-    } catch {
+    } catch (error) {
+      if (String(error?.message ?? error).includes('visualizer-unavailable-in-main-context')) {
+        return { ok: false, deferred: true };
+      }
       return false;
     }
   };
@@ -219,7 +244,14 @@ export const createHostAdapter = (folium) => {
   // ------------------------------------------------------------ lazy snapshot & restore
 
   /** Captures only the keys about to be modified for the first time, keeping storage tiny. */
-  const ensureLazySnapshot = async (store, { mode = false, initialMode = null, tuningMode = null, fxIds = [], intensity = false } = {}) => {
+  const ensureLazySnapshot = async (store, {
+    mode = false,
+    initialMode = null,
+    tuningMode = null,
+    fxIds = [],
+    intensity = false,
+    initialIntensity = null,
+  } = {}) => {
     if (!vis() || !store) return null;
     const existing = await store.get('snapshot');
     const snap = {
@@ -238,7 +270,8 @@ export const createHostAdapter = (folium) => {
       }
     }
     if (intensity && snap.intensity === undefined && capabilities().animationIntensity) {
-      snap.intensity = getAnimationIntensity();
+      const curIntensity = VALID_INTENSITIES.includes(initialIntensity) ? initialIntensity : getAnimationIntensity();
+      snap.intensity = curIntensity;
       dirty = true;
     }
     if (tuningMode && !(tuningMode in snap.tunings)) {
@@ -262,7 +295,6 @@ export const createHostAdapter = (folium) => {
     return snap;
   };
 
-  /** Full snapshot fallback (only touches currently active mode + any non-empty beatEffects if needed). */
   const snapshot = () => {
     if (!vis()) return null;
     const curMode = getMode();
@@ -280,9 +312,23 @@ export const createHostAdapter = (folium) => {
     };
   };
 
+  const writeWithRateLimitRetry = async (fn) => {
+    try {
+      let res = fn();
+      if (res && res.ok === false && res.reason === 'rate-limited') {
+        await sleep(WRITE_GAP_MS);
+        res = fn();
+      }
+      return Boolean(res?.ok);
+    } catch {
+      return false;
+    }
+  };
+
   const restore = async (saved) => {
     const v = vis();
     if (!saved || !v) return false;
+    let allOk = true;
 
     let tuningWrites = 0;
     for (const [mode, savedTuning] of Object.entries(saved.tunings ?? {})) {
@@ -296,7 +342,8 @@ export const createHostAdapter = (folium) => {
       const patch = fitToHost(info.tuning, diff);
       if (Object.keys(patch).length === 0) continue;
       if (tuningWrites > 0) await sleep(WRITE_GAP_MS);
-      v.setTuning(mode, patch);
+      const ok = await writeWithRateLimitRetry(() => v.setTuning(mode, patch));
+      if (!ok) allOk = false;
       tuningWrites += 1;
     }
 
@@ -304,23 +351,37 @@ export const createHostAdapter = (folium) => {
     for (const [id, savedFx] of Object.entries(saved.effects ?? {})) {
       if (!savedFx) continue;
       const now = effectState(id);
-      if (savedFx.parts) {
-        if (now.on !== savedFx.on || partsDiffer(now.parts ?? {}, savedFx.parts)) {
-          effectsPatch[id] = { on: savedFx.on, parts: { ...savedFx.parts } };
+      if (now.parts) {
+        if (savedFx.parts) {
+          if (now.on !== savedFx.on || partsDiffer(now.parts ?? {}, savedFx.parts)) {
+            effectsPatch[id] = { on: savedFx.on, parts: { ...savedFx.parts } };
+          }
+        } else if (typeof savedFx.on === 'boolean' && now.on !== savedFx.on) {
+          // [P2-1] 1.1.0 snapshot stored `{ on, strength }` for an effect that now declares `parts`: restore `on` only!
+          effectsPatch[id] = { on: savedFx.on };
         }
-      } else if (now.on !== savedFx.on || now.strength !== savedFx.strength) {
+      } else if (!savedFx.parts && (now.on !== savedFx.on || now.strength !== savedFx.strength)) {
         effectsPatch[id] = { on: savedFx.on, strength: savedFx.strength };
       }
     }
-    if (Object.keys(effectsPatch).length > 0) v.setBeatEffects(effectsPatch);
+    if (Object.keys(effectsPatch).length > 0) {
+      const ok = await writeWithRateLimitRetry(() => v.setBeatEffects(effectsPatch));
+      if (!ok) allOk = false;
+    }
 
-    if (saved.intensity && capabilities().animationIntensity) {
-      setAnimationIntensity(saved.intensity);
+    if (saved.intensity && VALID_INTENSITIES.includes(saved.intensity) && capabilities().animationIntensity) {
+      if (getAnimationIntensity() !== saved.intensity) {
+        const ok = await writeWithRateLimitRetry(() => v.setAnimationIntensity(saved.intensity));
+        if (!ok) allOk = false;
+      }
     }
     if (saved.mode && infoOf(saved.mode)) {
-      setMode(saved.mode);
+      if (getMode() !== saved.mode) {
+        const ok = await writeWithRateLimitRetry(() => v.setMode(saved.mode));
+        if (!ok) allOk = false;
+      }
     }
-    return true;
+    return allOk;
   };
 
   const shows = (mode, params, effects, intensity = null) => {

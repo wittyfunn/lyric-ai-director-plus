@@ -71,7 +71,9 @@ const SETTINGS = [
 
 export default async function activate(folium) {
   if (!isHostSupported(folium)) {
-    folium.ui?.toast?.('AI 歌词动画导演 Plus 2.0 需要 Folia 0.8.0（Folium 2 / 1.8+）或更新版本', { type: 'error' });
+    try {
+      folium.ui?.toast?.('AI 歌词动画导演 Plus 2.0 需要 Folia 0.8.0（Folium 2 / 1.8+）或更新版本', { type: 'error' });
+    } catch {}
     return undefined;
   }
 
