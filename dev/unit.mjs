@@ -2,6 +2,7 @@
 // Run: node dev/unit.mjs   (from the project folder)
 import assert from 'node:assert/strict';
 import { isHostSupported, createHostAdapter } from '../src/host-adapter.mjs';
+import { MAX_SONGS, MAX_MODE_PROFILES, MAX_RECENT_MODES, createStore } from '../src/store.mjs';
 import { MODE_PARAMS, buildDynamicSchema, sanitizeParams, paramSpecLine, sanitizeEffects, effectSpecLines, BEAT_EFFECTS } from '../src/params.mjs';
 import { PROFILES, TAGS } from '../src/profiles.mjs';
 import { buildSongContext, cleanLines, markChorus, songKeyOf } from '../src/song-context.mjs';
@@ -152,6 +153,110 @@ test('Task 1: Folium 2.0/2.1 version support and dynamic schema/lazy snapshot', 
   assert.deepEqual(state.fx['machi.glow'].parts, { lamp: 0.8, sign: 1.2 });
   assert.equal('strength' in lastFxPatches[lastFxPatches.length - 1]['machi.glow'], false, 'restore of parts effect must omit strength');
   assert.equal(counts.getTuning.sonnet ?? 0, 0, 'restore must not traverse untouched modes');
+});
+
+test('Task 2: store 450-song budget, audio/lock/casting persistence, and 3-round quota eviction', async () => {
+  assert.equal(MAX_SONGS, 450);
+  assert.equal(MAX_MODE_PROFILES, 100);
+  assert.equal(MAX_RECENT_MODES, 4);
+
+  const backing = new Map();
+  let quotaFailCount = 0;
+  const mockStorage = {
+    get: async (k) => (backing.has(k) ? JSON.parse(backing.get(k)) : undefined),
+    set: async (k, v) => {
+      if (quotaFailCount > 0 && k.startsWith('song:')) {
+        quotaFailCount -= 1;
+        throw new Error('storage quota exceeded');
+      }
+      backing.set(k, JSON.stringify(v));
+    },
+    delete: async (k) => { backing.delete(k); },
+  };
+  const store = createStore(mockStorage);
+
+  // 1) saveDecision strips redundant top field, preserves altMode/altParams/intensity
+  await store.saveBrief('netease:1', { summary: '雨夜', pace: 'static', valence: 'melancholic', tags: ['伤感'], confidence: 0.9 });
+  await store.saveDecision('netease:1', {
+    mode: 'nebbia',
+    params: { fogDensity: 1.2 },
+    fx: { 'nebbia.drizzleRide': { on: true, parts: { rain: 1.2 } } },
+    intensity: 'calm',
+    altMode: 'miro',
+    altParams: { snowNight: true },
+    reason: '车窗雾气贴合雨夜',
+    confidence: 0.88,
+    top: [{ id: 'nebbia', score: 1.1 }],
+  });
+  let song1 = await store.getSong('netease:1');
+  assert.equal('top' in song1.d, false, 'redundant top must be stripped');
+  assert.equal(song1.d.altMode, 'miro');
+  assert.deepEqual(song1.d.altParams, { snowNight: true });
+  assert.equal(song1.d.intensity, 'calm');
+  assert.equal(song1.b.pace, 'static');
+  assert.equal(song1.b.valence, 'melancholic');
+
+  // 2) saveAudio compact fingerprint < 70 bytes
+  await store.saveAudio('netease:1', { e: 0.7234, b: 0.5412, d: 0.3199, p: 0.8812, ph: 'd', extraNoise: 123 });
+  song1 = await store.getSong('netease:1');
+  const serializedAudio = JSON.stringify(song1.a);
+  assert.ok(serializedAudio.length < 70, `audio fingerprint too big: ${serializedAudio}`);
+  assert.deepEqual(song1.a, { e: 0.72, b: 0.54, d: 0.32, p: 0.88, ph: 'd' });
+
+  // 3) setLocked & setRecalibrate do not overwrite preferred mode
+  await store.setLocked('netease:1', true);
+  await store.setRecalibrate('netease:1', true);
+  song1 = await store.getSong('netease:1');
+  assert.equal(song1.locked, true);
+  assert.equal(song1.recal, 1);
+  assert.equal(song1.d.mode, 'nebbia');
+  await store.setLocked('netease:1', false);
+  await store.setRecalibrate('netease:1', false);
+  song1 = await store.getSong('netease:1');
+  assert.equal(Boolean(song1.locked), false);
+  assert.equal(Boolean(song1.recal), false);
+  assert.equal(song1.d.mode, 'nebbia');
+
+  // 4) pushRecentMode caps at 4, newest at head, folds duplicates
+  await store.pushRecentMode('machi');
+  await store.pushRecentMode('machi');
+  assert.deepEqual(await store.getRecentModes(), ['machi']);
+  await store.pushRecentMode('miro');
+  await store.pushRecentMode('nebbia');
+  await store.pushRecentMode('tune');
+  await store.pushRecentMode('metaphor');
+  assert.deepEqual(await store.getRecentModes(), ['metaphor', 'tune', 'nebbia', 'miro']);
+
+  // 5) modeProfiles cap at 100
+  const bigProfiles = {};
+  for (let i = 0; i < 110; i += 1) {
+    bigProfiles[`mod:p${i}:stage`] = { label: `P${i}`, at: 1000 + i };
+  }
+  await store.saveModeProfiles(bigProfiles);
+  const keptProfiles = await store.getModeProfiles();
+  assert.equal(Object.keys(keptProfiles).length, MAX_MODE_PROFILES);
+  assert.equal('mod:p0:stage' in keptProfiles, false);
+  assert.equal('mod:p109:stage' in keptProfiles, true);
+
+  // 6) Review Focus #5: safeSet survives 2 consecutive storage quota exceeded errors
+  // by evicting oldest 1/4 songs per round while preserving taste/casting/snapshot
+  await store.saveTaste({ v: 1, items: [{ k: 't1', kind: 'up', to: 'miro' }] });
+  await store.saveCasting({ strategy: 'mod', prefs: { 'mod:huajian:stage': { status: 'fav', note: '适合古风' } } });
+  await store.saveSnapshot({ v: 2, mode: 'classic', tunings: {}, effects: {} });
+  for (let i = 2; i <= 20; i += 1) {
+    await store.saveDecision(`netease:${i}`, { mode: 'classic', params: {}, reason: 'ok', confidence: 0.8 });
+  }
+  assert.equal(await store.count(), 20);
+  quotaFailCount = 2; // fail 2 rounds -> evicts 1/4 (5) then 1/4 of remaining 15 (~4)
+  await store.saveDecision('netease:999', { mode: 'sonnet', params: {}, reason: 'quota-test', confidence: 0.9 });
+  assert.equal(quotaFailCount, 0);
+  const afterCount = await store.count();
+  assert.ok(afterCount < 20 && afterCount >= 11, `expected multi-round eviction, got ${afterCount}`);
+  assert.equal((await store.getSong('netease:999'))?.d?.mode, 'sonnet');
+  assert.equal((await store.getSong('netease:1')), null, 'oldest song evicted');
+  assert.equal((await store.getTaste()).items.length, 1, 'taste preserved');
+  assert.equal((await store.getCasting()).strategy, 'mod', 'casting preserved');
+  assert.equal((await store.getSnapshot()).mode, 'classic', 'snapshot preserved');
 });
 
 test('sanitizeParams drops unknown keys and clamps', () => {
