@@ -220,7 +220,7 @@ export const createHostAdapter = (folium) => {
   // ------------------------------------------------------------ lazy snapshot & restore
 
   /** Captures only the keys about to be modified for the first time, keeping storage tiny. */
-  const ensureLazySnapshot = async (store, { mode = false, tuningMode = null, fxIds = [], intensity = false } = {}) => {
+  const ensureLazySnapshot = async (store, { mode = false, initialMode = null, tuningMode = null, fxIds = [], intensity = false } = {}) => {
     if (!vis() || !store) return null;
     const existing = await store.get('snapshot');
     const snap = {
@@ -232,7 +232,7 @@ export const createHostAdapter = (folium) => {
     let dirty = false;
 
     if (mode && snap.mode === undefined) {
-      const cur = getMode();
+      const cur = initialMode ?? getMode();
       if (cur) {
         snap.mode = cur;
         dirty = true;

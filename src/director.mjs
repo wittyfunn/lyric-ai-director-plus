@@ -1,64 +1,115 @@
-// The main flow: song changes -> memory or (brief -> local ranking -> decision)
-// -> apply at a safe moment. One `generation` per displayed song; work that
-// finishes after the song changed still lands in that song's memory but never
-// touches the player.
+// Dual-core AI lyric stage director state machine (v2.0.0):
+//   - Line-boundary `isSafeMoment` + 8s forced timeout fallback + `applyToken`
+//     decoupled from global `busy` (waiting for a gap never blocks buttons or prefetch).
+//   - Minimalist 3-state remembered-song anti-repeat routing (`locked` / preferred /
+//     0-cost slide to `altMode + altParams` or snapshot-reset local substitute).
+//   - Independent dimension yielding (`userOverrodeMode` vs `userOverrodeIntensity`).
+//   - Instant non-blocking `chooseMode` with `manualTuneEpoch` + `AbortController`.
+//   - Dual-layer audio perception (`folium.analysis` + `stageLayers` probe + post-listen `recal`).
+//   - Silent background batch recognition of unknown third-party mods (`describeMods`).
 
 import { buildSongContext, cleanLines, songKeyOf } from './song-context.mjs';
-import { BRIEF_SYSTEM, buildBriefUser, DECIDE_SYSTEM, buildDecideUser, TUNE_SYSTEM, buildTuneUser } from './prompts.mjs';
-import { rankModes } from './ranker.mjs';
+import { buildBriefMessages, parseBrief, buildDecideMessages, parseDecision, buildManualTuneMessages } from './prompts.mjs';
+import { rankModes, inferSongAxes, pickTopCandidates } from './ranker.mjs';
 import { sanitizeParams, sanitizeEffects } from './params.mjs';
-import { PROFILES } from './profiles.mjs';
+import { createModeCatalog } from './mode-catalog.mjs';
+import { readHostAnalysis, createAudioProbe, detectContradiction, summarizeAudioFingerprint } from './audio-probe.mjs';
+import { parseLegacyData, pickAndReadLegacyFile, mergeLegacyIntoStore } from './import.mjs';
 import { chatJson, testConnection } from './llm.mjs';
 import { addFeedback, briefPrint, describeItem, emptyTaste, normalizeTaste, similarExamples, tasteBias, tasteSummary } from './taste.mjs';
 import { baseUrlFor, isLocalUrl, thinkingMethodFor, THINKING_OFF } from './providers.mjs';
 
 const LYRICS_WAIT_MS = 5000;
-const USER_CHANGE_GRACE_MS = 2000; // host-side switches right after a song change are not the user
-const SAFE_POLL_MS = 200;
-const RECENT_MAX = 6;
+const DEFAULT_MAX_SAFE_WAIT_MS = 8000;
+const DEFAULT_USER_GRACE_MS = 2000;
+const DEFAULT_SETTLE_MS = 8000;
+const SAFE_POLL_MS = 120;
 const CACHED_PRICE_RATIO = 0.1;
-const SETTLE_MS = 8000; // a manual mode counts as taste once the user stays on it this long
+const DESCRIBE_BATCH_SIZE = 15;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/* Is `pos` (seconds) a moment where switching will not cut a sung line? M0: a
- * switch is a hard cut with a 90-270 ms hitch, so only before the first line or
- * inside a real gap between lines. */
+/**
+ * Line-boundary safe switch window:
+ *   - Untimed / instrumental tracks -> always safe.
+ *   - >= 0.3s before the first sung line, or >= the end of the last sung line -> safe.
+ *   - Any boundary window from `line[i].endTime` up to `line[i+1].startTime + 0.35s` -> safe.
+ *   - Middle of a sung line -> wait for next line boundary (up to 8s timeout).
+ */
 export const isSafeMoment = (lines, pos) => {
-  const timed = lines.filter((line) => Number.isFinite(line.startTime) && Number.isFinite(line.endTime));
+  const timed = (Array.isArray(lines) ? lines : [])
+    .filter((line) => Number.isFinite(line?.startTime) && Number.isFinite(line?.endTime))
+    .sort((a, b) => a.startTime - b.startTime);
   if (timed.length === 0) return true;
-  if (pos < timed[0].startTime - 0.4) return true;
-  for (let i = 0; i < timed.length; i += 1) {
-    const line = timed[i];
-    const next = timed[i + 1];
-    if (pos >= line.startTime - 0.2 && pos < line.endTime + 0.2) return false;
-    if (next && pos >= line.endTime && pos < next.startTime) {
-      return next.startTime - line.endTime >= 1.5 && next.startTime - pos >= 0.8;
-    }
+  if (pos <= timed[0].startTime - 0.3) return true;
+  if (pos >= timed[timed.length - 1].endTime) return true;
+  for (let i = 0; i < timed.length - 1; i += 1) {
+    if (pos >= timed[i].endTime && pos <= timed[i + 1].startTime + 0.35) return true;
   }
-  return pos >= timed[timed.length - 1].endTime + 0.2;
+  return false;
 };
 
-export const createDirector = ({ folium, host, store, settings, onChange }) => {
+const clampIntensityByAxes = (intensity, songAxes) => {
+  let val = ['calm', 'normal', 'chaotic'].includes(intensity) ? intensity : 'normal';
+  if ((songAxes.pace === 'static' || songAxes.valence === 'melancholic') && songAxes.pace !== 'dynamic' && val === 'chaotic') {
+    val = 'normal';
+  }
+  if (songAxes.pace === 'dynamic' && val === 'calm') {
+    val = 'normal';
+  }
+  return val;
+};
+
+export const createDirector = ({
+  folium,
+  host,
+  store,
+  settings,
+  modeCatalog = null,
+  audioProbe = null,
+  onChange = null,
+  maxSafeWaitMs = DEFAULT_MAX_SAFE_WAIT_MS,
+  userChangeGraceMs = DEFAULT_USER_GRACE_MS,
+  settleMs = DEFAULT_SETTLE_MS,
+}) => {
   const log = folium.log;
+  const renderListeners = new Set();
+  const catalog = modeCatalog ?? createModeCatalog(store);
+
   let generation = 0;
+  let applyToken = 0;
+  let manualTuneEpoch = 0;
+  let manualTuneAbort = null;
+  let decideAbort = null;
   let disposed = false;
-  let current = null; // per displayed song
+
+  let current = null;
+  let next = null;
+  let busy = null;
+  let describingMods = false;
   let lastLyrics = { key: null, lines: [] };
   let lastTheme = { theme: null, at: 0 };
   let totals = { calls: 0, input: 0, output: 0, cached: 0, cost: 0 };
   let recentModes = [];
-  let busy = null; // promise of the decision in flight for `current`
-  let next = null; // the next song in the queue, prepared in the background
-  let taste = emptyTaste(); // M5: the user's feedback on past picks
+  let taste = emptyTaste();
+  let settleTimer = null;
+  let prepareTimer = null;
 
   const emit = () => {
     try {
       onChange?.();
     } catch (error) {
-      log.warn('面板刷新出错', { message: String(error?.message ?? error) });
+      log?.warn?.('面板刷新出错', { message: String(error?.message ?? error) });
+    }
+    for (const listener of renderListeners) {
+      try {
+        listener();
+      } catch (error) {
+        log?.warn?.('面板监听回调出错', { message: String(error?.message ?? error) });
+      }
     }
   };
+
   const setPhase = (target, phase, message = '') => {
     if (!target) return;
     target.phase = phase;
@@ -66,15 +117,46 @@ export const createDirector = ({ folium, host, store, settings, onChange }) => {
     if (target === current || target === next) emit();
   };
 
+  const probe = audioProbe ?? createAudioProbe({
+    enabled: () => settings().audioProbe !== false,
+    onFingerprintReady: (songKey, fp) => {
+      (async () => {
+        await store.saveAudio(songKey, fp);
+        const entry = await store.getSong(songKey);
+        const briefPace = entry?.b ? inferSongAxes(entry.b, null).pace : null;
+        if (briefPace && detectContradiction(briefPace, fp)) {
+          const alreadyCalibrated = current?.key === songKey && current?.usedRealAudio;
+          if (!alreadyCalibrated) await store.setRecalibrate(songKey, true);
+        }
+        if (current?.key === songKey) {
+          current.audioFp = fp;
+          emit();
+        }
+      })().catch(() => {});
+    },
+  });
+
+  const syncCatalogModes = () => {
+    const modes = host.listModes();
+    catalog.syncLiveModes(modes);
+    return modes;
+  };
+
+  const nameOf = (modeId) => catalog.labelOf(modeId);
+  const pureMusicDetector = () => (typeof folium?.lyrics?.isPureMusicText === 'function' ? (t) => folium.lyrics.isPureMusicText(t) : null);
+  const beatFxOn = () => settings().beatFx !== false && ['on', 'cached'].includes(host.beatMode());
+
+  // ------------------------------------------------------------ accounting & LLM
+
   const costOf = (usage) => {
     const values = settings();
     const fresh = Math.max(0, usage.input - usage.cached);
     return (fresh * values.priceIn + usage.cached * values.priceIn * CACHED_PRICE_RATIO + usage.output * values.priceOut) / 1e6;
   };
 
-  const account = async (song, usage) => {
+  const account = async (songJob, usage) => {
     const cost = costOf(usage);
-    for (const target of [song?.usage, totals].filter(Boolean)) {
+    for (const target of [songJob?.usage, totals].filter(Boolean)) {
       target.calls += 1;
       target.input += usage.input;
       target.output += usage.output;
@@ -84,8 +166,6 @@ export const createDirector = ({ folium, host, store, settings, onChange }) => {
     await store.set('stats', totals).catch(() => {});
   };
 
-  /* What the user configured, resolved: base URL, key, reasoning-off fields and
-   * the remembered field quirks of this endpoint + model. */
   const endpoint = async () => {
     const values = settings();
     const baseUrl = baseUrlFor(values);
@@ -103,33 +183,79 @@ export const createDirector = ({ folium, host, store, settings, onChange }) => {
       temperature: values.temperature,
       thinkingFields: THINKING_OFF[method] ?? {},
       compatKey,
-      compat: (await store.get(compatKey)) ?? {},
+      compat: await store.getCompat(compatKey),
     };
   };
 
   const rememberCompat = async (config, compat) => {
-    if (JSON.stringify(compat) !== JSON.stringify(config.compat)) await store.set(config.compatKey, compat).catch(() => {});
+    if (JSON.stringify(compat) !== JSON.stringify(config.compat)) {
+      await store.saveCompat(config.compatKey, compat).catch(() => {});
+    }
   };
 
-  const callModel = async (target, system, user) => {
+  const callModelMessages = async (target, messages, signal = null) => {
     const config = await endpoint();
-    const result = await chatJson({ ...config, system, user });
+    const result = await chatJson({ ...config, messages, signal });
     await rememberCompat(config, result.compat);
-    if (result.thought) target.thought = true;
+    if (result.thought && target) target.thought = true;
     await account(target, result.usage);
     return result;
   };
 
-  /* Lyrics for `song`: the `lyrics.loaded` event when it came (or comes within
-   * LYRICS_WAIT_MS), else the lines on screen, else the online source through
-   * the public `omni.getLyrics`. The event alone is not enough: when the mod
-   * starts (or is set up) mid-song, that event has already gone by. */
+  // ------------------------------------------------------------ silent mod description
+
+  const redescribeMods = async ({ force = false, silent = false } = {}) => {
+    if (describingMods || disposed) return '正在认识模组中…';
+    const liveModes = syncCatalogModes();
+    if (force) await catalog.clearGeneratedProfiles();
+    const unknown = catalog.listUnprofiledModes(liveModes);
+    if (unknown.length === 0) return '当前安装的模组都已认识';
+
+    describingMods = true;
+    emit();
+    let recognized = 0;
+    try {
+      for (let i = 0; i < unknown.length; i += DESCRIBE_BATCH_SIZE) {
+        if (disposed) break;
+        const batch = unknown.slice(i, i + DESCRIBE_BATCH_SIZE);
+        const prompt = catalog.buildDescribePrompt(batch);
+        const { json } = await callModelMessages(null, [
+          { role: 'system', content: prompt.system },
+          { role: 'user', content: prompt.user },
+        ]);
+        const parsed = catalog.parseDescribeResponse(json, batch);
+        recognized += Object.keys(parsed).length;
+        if (Object.keys(parsed).length > 0) await catalog.saveGeneratedProfiles(parsed);
+      }
+      if (current?.brief) current.ranked = rankForPanel(current.brief, current.audioFp);
+      return `已认识 ${recognized} 个新模组`;
+    } catch (error) {
+      if (!silent) throw error;
+      log?.info?.('后台静默认识新模组跳过', { message: String(error?.message ?? error) });
+      return null;
+    } finally {
+      describingMods = false;
+      emit();
+    }
+  };
+
+  const maybeBackgroundDescribeMods = () => {
+    if (disposed || describingMods || settings().describeMods === false) return;
+    const unknown = catalog.listUnprofiledModes(syncCatalogModes());
+    if (unknown.length === 0) return;
+    endpoint()
+      .then(() => redescribeMods({ force: false, silent: true }))
+      .catch(() => {});
+  };
+
+  // ------------------------------------------------------------ lyrics & ranking helpers
+
   const lyricsFor = async (song, key, gen) => {
     const until = performance.now() + LYRICS_WAIT_MS;
     while (performance.now() < until) {
       if (gen !== generation || disposed) return null;
       if (lastLyrics.key === key) return lastLyrics.lines;
-      await sleep(150);
+      await sleep(120);
     }
     if (lastLyrics.key === key) return lastLyrics.lines;
     if (songKeyOf(folium.playback.getState().song) === key) {
@@ -141,15 +267,11 @@ export const createDirector = ({ folium, host, store, settings, onChange }) => {
         const fetched = await folium.omni.getLyrics(song);
         if (fetched.lines.length > 0) return fetched.lines;
       } catch (error) {
-        log.info('在线歌词也拿不到，按无歌词处理', { message: String(error?.code ?? error?.message ?? error) });
+        log?.info?.('在线歌词也拿不到，按无歌词处理', { message: String(error?.code ?? error?.message ?? error) });
       }
     }
     return [];
   };
-
-  // ------------------------------------------------------------ taste (M5)
-
-  const nameOf = (mode) => PROFILES[mode]?.name ?? mode;
 
   const summaryText = () => {
     const { liked, disliked } = tasteSummary(taste);
@@ -159,252 +281,353 @@ export const createDirector = ({ folium, host, store, settings, onChange }) => {
     return parts.join('；');
   };
 
-  /* Feedback on the song `target` shows. Only once it has a brief to compare
-   * later songs with; nothing is kept when the user turned learning off. */
   const remember = async (target, kind, { from = null, to = null } = {}) => {
     if (!settings().learnTaste || !target?.brief || !target.key) return false;
     taste = addFeedback(taste, { k: target.key, t: target.song?.title ?? '', ...briefPrint(target.brief), kind, from, to });
-    await store.set('taste', taste).catch(() => {});
+    await store.saveTaste(taste).catch(() => {});
     emit();
     return true;
   };
 
-  /* The AI's own pick for the song on screen, if what shows came from it. */
   const aiPickOf = (target) => (target?.decision && !['user-memory'].includes(target.decidedBy) ? target.decision.mode : null);
 
-  /* Manual switches settle before they count, so flicking through modes is not taste. */
-  let settleTimer = null;
+  const rankForPanel = (brief, audioFp = null) => {
+    if (!brief) return null;
+    const modes = syncCatalogModes();
+    const bias = settings().learnTaste && taste.items.length > 0 ? tasteBias(taste, briefPrint(brief)) : {};
+    return rankModes(brief, modes, {
+      profileOf: catalog.profileOf,
+      isModMode: catalog.isModMode,
+      recentModes,
+      tasteBiasMap: bias,
+      casting: catalog.getCasting(),
+      audioFp,
+    }).ranked;
+  };
+
+  // ------------------------------------------------------------ applying (decoupled from busy)
+
+  const applyNow = async (target, plan, { skipMode = false, initialMode = null } = {}) => {
+    const values = settings();
+    const modeInfo = host.infoOf(plan.mode);
+    if (!modeInfo) return { switched: false, written: {}, notes: [], fx: {}, intensityApplied: false };
+
+    const willWriteMode = !skipMode && !target?.userOverrodeMode;
+    const hasParams = Boolean(plan.params && Object.keys(plan.params).length > 0);
+    const willWriteParams = values.applyParams !== false && (hasParams || Boolean(plan.resetFromSnapshot));
+    const fxRaw = plan.fx ?? plan.beatEffects ?? {};
+    const willWriteFx = beatFxOn() && Object.keys(fxRaw).length > 0;
+    const intensityVal = plan.intensity ?? plan.animationIntensity ?? null;
+    const willWriteIntensity = values.adjustIntensity !== false
+      && !target?.userOverrodeIntensity
+      && ['calm', 'normal', 'chaotic'].includes(intensityVal)
+      && host.capabilities().animationIntensity;
+
+    await host.ensureLazySnapshot(store, {
+      mode: willWriteMode || Boolean(initialMode),
+      initialMode,
+      tuningMode: willWriteParams ? plan.mode : null,
+      fxIds: willWriteFx ? Object.keys(fxRaw) : [],
+      intensity: willWriteIntensity,
+    });
+
+    const switched = willWriteMode ? host.setMode(plan.mode) : false;
+
+    let written = {};
+    let notes = [];
+    if (willWriteParams) {
+      if (plan.resetFromSnapshot) {
+        const snap = await store.getSnapshot();
+        if (snap?.tunings?.[plan.mode]) {
+          ({ written, notes } = host.setParams(plan.mode, snap.tunings[plan.mode]));
+        }
+      } else if (hasParams) {
+        ({ written, notes } = host.setParams(plan.mode, plan.params));
+      }
+    }
+
+    let fx = {};
+    if (willWriteFx) {
+      fx = host.setBeatEffects(plan.mode, fxRaw);
+    }
+
+    let intensityApplied = false;
+    if (willWriteIntensity) {
+      intensityApplied = host.setAnimationIntensity(intensityVal);
+    }
+
+    recentModes = await store.pushRecentMode(plan.mode).catch(() => recentModes);
+    return { switched, written, notes, fx, intensityApplied };
+  };
+
+  const applyWhenSafe = async (gen, target, plan, phaseDone, { manual = false } = {}) => {
+    applyToken += 1;
+    const myToken = applyToken;
+    const rawLines = target.lines ?? (lastLyrics.key === target.key ? lastLyrics.lines : folium.lyrics.getLines());
+    const lines = cleanLines(rawLines, pureMusicDetector());
+    const deadline = performance.now() + maxSafeWaitMs;
+    let waited = false;
+
+    for (;;) {
+      if (disposed || gen !== generation || myToken !== applyToken) return false;
+      if (!manual && target.userOverrodeMode) return false;
+      if (manual && host.getMode() !== plan.mode) return false;
+
+      const { position, song, state } = folium.playback.getState();
+      if (!song) return false;
+
+      const wantIntensity = settings().adjustIntensity !== false && !target.userOverrodeIntensity
+        ? (plan.intensity ?? plan.animationIntensity ?? null)
+        : null;
+      if (!plan.resetFromSnapshot && host.shows(plan.mode, settings().applyParams !== false ? plan.params : null, beatFxOn() ? (plan.fx ?? plan.beatEffects) : null, wantIntensity)) {
+        break;
+      }
+      if (state !== 'playing' || isSafeMoment(lines, position) || performance.now() >= deadline) {
+        break;
+      }
+      if (!waited) {
+        waited = true;
+        setPhase(target, 'waiting-gap', '等句间空隙切换画面');
+      }
+      const remaining = deadline - performance.now();
+      await sleep(Math.min(SAFE_POLL_MS, Math.max(15, remaining)));
+    }
+
+    if (disposed || gen !== generation || myToken !== applyToken) return false;
+    if (!manual && target.userOverrodeMode) return false;
+    if (manual && host.getMode() !== plan.mode) return false;
+
+    const result = await applyNow(target, plan, { skipMode: manual });
+    target.applied = { mode: plan.mode, ...result };
+    setPhase(target, phaseDone, target.phase === 'waiting-gap' ? '' : target.message);
+    return true;
+  };
+
+  // ------------------------------------------------------------ manual tuning (epoch-cancellable)
+
+  const tuneManual = async (target, mode, epoch, signal, initialMode = null) => {
+    const values = settings();
+    const modeInfo = host.infoOf(mode);
+    if (initialMode) {
+      await host.ensureLazySnapshot(store, { mode: true, initialMode }).catch(() => {});
+    }
+    if (!values.applyParams || !target?.brief || !modeInfo) return null;
+    const tuningKeys = Object.keys(modeInfo.tuning ?? {});
+    const fxList = beatFxOn() ? host.listBeatEffects(mode) : [];
+    if (tuningKeys.length === 0 && fxList.length === 0) return null;
+
+    const gen = generation;
+    setPhase(target, 'tuning', `正在按这首歌调整 ${nameOf(mode)} 的参数`);
+    try {
+      const profile = catalog.profileOf(modeInfo);
+      const audioSummary = target.audioSummary || summarizeAudioFingerprint(target.audioFp);
+      const messages = buildManualTuneMessages(target.brief, modeInfo, profile, {
+        title: target.song?.title ?? '',
+        artist: target.song?.artist ?? '',
+        effects: fxList,
+        userHint: values.userHint,
+        audioSummary,
+      });
+      const { json } = await callModelMessages(target, messages, signal);
+
+      if (disposed || epoch !== manualTuneEpoch || target.userMode !== mode) return null;
+      const tuned = {
+        mode,
+        params: sanitizeParams(mode, json?.params, modeInfo.tuning),
+        fx: beatFxOn() ? sanitizeEffects(mode, json?.beatEffects ?? json?.effects, fxList) : {},
+        reason: typeof json?.reason === 'string' ? json.reason.slice(0, 60) : '',
+      };
+      target.tuned = tuned;
+      if (values.remember) await store.saveUserChoice(target.key, mode, tuned).catch(() => {});
+      if (gen === generation && epoch === manualTuneEpoch && host.getMode() === mode) {
+        await applyWhenSafe(gen, target, tuned, 'user', { manual: true });
+        if (epoch === manualTuneEpoch && target === current) {
+          setPhase(target, 'user', `已换成 ${nameOf(mode)}，参数已贴合本首歌`);
+        }
+      }
+      return tuned;
+    } catch (error) {
+      if (error?.name === 'AbortError' || error?.aborted || epoch !== manualTuneEpoch) return null;
+      log?.warn?.('手动换模式后调参失败', { message: String(error?.message ?? error) });
+      if (target === current && target.userMode === mode) {
+        setPhase(target, 'user', `已换成 ${nameOf(mode)}`);
+      }
+      return null;
+    }
+  };
+
   const settleSwitch = async (target) => {
     clearTimeout(settleTimer);
     settleTimer = null;
     if (!target?.userMode || target.tasteRecorded === target.userMode) return;
     const from = aiPickOf(target);
-    if (from === target.userMode) return; // looked around and came back
+    if (from === target.userMode) return;
     target.tasteRecorded = target.userMode;
     await remember(target, 'switch', { from, to: target.userMode });
-    if (target === current && host.currentMode() === target.userMode) await tuneManual(target, target.userMode);
+    if (target === current && host.getMode() === target.userMode) {
+      manualTuneEpoch += 1;
+      const myEpoch = manualTuneEpoch;
+      manualTuneAbort?.abort();
+      manualTuneAbort = new AbortController();
+      await tuneManual(target, target.userMode, myEpoch, manualTuneAbort.signal);
+    }
   };
 
-  /* The user picked `mode` by hand: the AI fills in its parameters (and beat
-   * effects) for this song from the brief, one step-2-sized call; they go out
-   * at a safe moment and are remembered with the user's choice. */
-  const tuneManual = async (target, mode) => {
+  // ------------------------------------------------------------ thinking (Step 1 + Step 2)
+
+  const think = async (job, {
+    song,
+    key,
+    lines,
+    durationSeconds,
+    theme,
+    entry = {},
+    force = false,
+    rebrief = false,
+    recalibrate = false,
+    persist = true,
+    recent = recentModes,
+    avoid = null,
+    signal = null,
+  }) => {
     const values = settings();
-    if (!values.applyParams || !target?.brief || !PROFILES[mode]) return null;
-    const effects = beatFxOn() ? host.listBeatEffects(mode) : [];
-    if (Object.keys(PROFILES[mode].knobs ?? {}).length === 0 && effects.length === 0) return null;
-    const gen = generation;
-    setPhase(target, 'tuning', `正在按这首歌给 ${nameOf(mode)} 调参数`);
-    try {
-      const { json } = await callModel(target, TUNE_SYSTEM, buildTuneUser({
-        brief: target.brief,
-        title: target.song.title,
-        artist: target.song.artist,
-        mode,
-        effects,
-        userHint: values.userHint,
-      }));
-      if (target.userMode !== mode) return null; // switched again meanwhile
-      const tuned = {
-        mode,
-        params: sanitizeParams(mode, json?.params),
-        fx: beatFxOn() ? sanitizeEffects(json?.effects, effects) : {},
-        reason: typeof json?.reason === 'string' ? json.reason : '',
-      };
-      target.tuned = tuned;
-      if (values.remember) await store.saveUserChoice(target.key, mode, tuned).catch(() => {});
-      if (gen === generation) await applyWhenSafe(gen, target, tuned, 'user', { manual: true });
-      setPhase(target, 'user', `你换成了 ${nameOf(mode)}，AI 已按这首歌调好参数`);
-      return tuned;
-    } catch (error) {
-      log.warn('手动换模式后调参数失败', { message: String(error?.message ?? error) });
-      setPhase(target, 'user', `你换成了 ${nameOf(mode)}（没能调参数：${String(error?.message ?? error)}）`);
-      return null;
-    }
-  };
+    const hostAudio = values.audioProbe !== false ? await readHostAnalysis(folium, song) : null;
+    const audioFp = hostAudio ?? entry?.a ?? null;
+    const audioSummary = hostAudio?.summary ?? summarizeAudioFingerprint(audioFp);
+    job.audioFp = audioFp;
+    job.audioSummary = audioSummary;
+    job.usedRealAudio = Boolean(audioFp);
 
-  /* Choices made by hand before M5 (song memory with both a pick and a user mode). */
-  const importPastChoices = async () => {
-    for (const key of (await store.keys()).slice().reverse()) {
-      const entry = await store.getSong(key);
-      if (!entry?.u?.mode || !entry.b) continue;
-      const from = entry.d?.mode && entry.d.mode !== entry.u.mode ? entry.d.mode : null;
-      taste = addFeedback(taste, { k: key, t: '', ...briefPrint(entry.b), kind: 'switch', from, to: entry.u.mode, at: entry.u.at });
-    }
-    await store.set('taste', taste).catch(() => {});
-  };
-
-  /* The local ranking of a remembered song, for the panel: no AI call. */
-  const rankForPanel = (brief) => {
-    if (!brief) return null;
-    const bias = settings().learnTaste && taste.items.length > 0 ? tasteBias(taste, briefPrint(brief)) : {};
-    return rankModes(brief, host.listModes().map((mode) => mode.id), bias).ranked;
-  };
-
-  // ------------------------------------------------------------ applying
-
-  const ensureSnapshot = async () => {
-    const existing = await store.get('snapshot');
-    const saved = host.snapshot();
-    if (!existing) {
-      if (saved) await store.set('snapshot', saved);
-    } else if (!existing.effects && saved?.effects) {
-      // Snapshots from before 0.5.0 never touched 智能动感; add it before the first effect write.
-      await store.set('snapshot', { ...existing, effects: saved.effects });
-    }
-  };
-
-  /* The AI sets beat effects only while 智能动感 plays and the user allows it. */
-  const beatFxOn = () => settings().beatFx && ['on', 'cached'].includes(host.beatMode());
-
-  const applyNow = async (decision) => {
-    await ensureSnapshot();
-    const switched = host.setMode(decision.mode);
-    let written = {};
-    let notes = [];
-    if (settings().applyParams && decision.params && Object.keys(decision.params).length > 0) {
-      ({ written, notes } = host.setParams(decision.mode, decision.params));
-    }
-    let fx = {};
-    if (beatFxOn() && decision.fx && Object.keys(decision.fx).length > 0) fx = host.setEffects(decision.mode, decision.fx);
-    recentModes = [decision.mode, ...recentModes.filter((mode) => mode !== decision.mode)].slice(0, RECENT_MAX);
-    await store.set('recent', recentModes).catch(() => {});
-    return { switched, written, notes, fx };
-  };
-
-  /* Waits for a moment that will not cut a sung line, then applies. Nothing to
-   * wait for when the player already shows this choice, or while it is paused
-   * (a switch on a still frame interrupts nothing). */
-  const applyWhenSafe = async (gen, target, decision, phaseDone, { manual = false } = {}) => {
-    const lines = cleanLines(target.lines ?? (lastLyrics.key === target.key ? lastLyrics.lines : folium.lyrics.getLines()));
-    let waited = false;
-    for (;;) {
-      if (gen !== generation || disposed || (target.userOverrode && !manual)) return false;
-      if (manual && host.currentMode() !== decision.mode) return false; // the user moved on
-      const { position, song, state } = folium.playback.getState();
-      if (!song) return false;
-      if (host.shows(decision.mode, settings().applyParams ? decision.params : null, beatFxOn() ? decision.fx : null)) break;
-      if (state !== 'playing' || isSafeMoment(lines, position)) break;
-      if (!waited) {
-        waited = true;
-        setPhase(target, 'waiting-gap', '等歌词空隙再切换，避免唱到一半换画面');
-      }
-      await sleep(SAFE_POLL_MS);
-    }
-    const result = await applyNow(decision);
-    target.applied = { mode: decision.mode, ...result };
-    setPhase(target, phaseDone);
-    return true;
-  };
-
-  // ------------------------------------------------------------ deciding
-
-  /*
-   * brief (cached per song) -> local ranking -> decision, for any song: the one
-   * on screen or the next one in the queue. `job` collects phase, usage and what
-   * was found, for the panel; nothing here touches the player.
-   */
-  const think = async (job, { song, key, lines, durationSeconds, theme, entry, force = false, rebrief = false, persist = true, recent = recentModes, avoid = null }) => {
-    const values = settings();
-    let brief = !rebrief ? entry.b : null;
+    let brief = !rebrief ? entry?.b : null;
     if (!brief) {
-      setPhase(job, 'briefing', '正在理解这首歌（第 1 步）');
-      const context = buildSongContext({ song, lines, durationSeconds, theme });
-      const { json } = await callModel(job, BRIEF_SYSTEM, buildBriefUser(context));
-      brief = store.compactBrief(json);
+      setPhase(job, 'briefing', '正在理解歌曲气质（第 1 步）');
+      const context = buildSongContext({
+        song,
+        lines,
+        durationSeconds,
+        theme,
+        isPureMusicText: pureMusicDetector(),
+        audioSummary,
+      });
+      const { json } = await callModelMessages(job, buildBriefMessages(context, audioSummary), signal);
+      brief = store.compactBrief(parseBrief(json));
       job.instrumental = context.instrumental;
-      // A brief written without lyrics is a guess; keep it for this play only.
       if (persist && !context.instrumental) await store.saveBrief(key, brief);
     }
     job.brief = brief;
 
-    // The evaluation scores the general judgement, so it leaves the user's taste out.
+    const liveModes = syncCatalogModes().filter((m) => m.id !== avoid);
+    const liveMap = new Map(liveModes.map((m) => [m.id, m]));
+    const casting = catalog.getCasting();
     const useTaste = persist && values.learnTaste && taste.items.length > 0;
     const print = briefPrint(brief);
-    const modes = host.listModes().filter((mode) => mode.id !== avoid);
-    const { ranked, unprofiled, decisive } = rankModes(brief, modes.map((mode) => mode.id), useTaste ? tasteBias(taste, print) : {});
+
+    const rankRes = rankModes(brief, liveModes, {
+      profileOf: catalog.profileOf,
+      isModMode: catalog.isModMode,
+      recentModes: recent,
+      tasteBiasMap: useTaste ? tasteBias(taste, print) : {},
+      casting,
+      audioFp,
+      excludeIds: avoid ? [avoid] : [],
+    });
+    const { ranked, guardRelaxed, songAxes, decisive } = rankRes;
     job.ranked = ranked;
+    job.guardRelaxed = guardRelaxed;
+
     const examples = useTaste ? similarExamples(taste, print, key) : [];
     job.tasteUsed = examples.length;
-    const top = ranked.slice(0, 3);
-    if (top.length === 0) throw new Error('没有可用的内置模式');
 
+    const topCandidates = pickTopCandidates(ranked, recent, 4).map((item) => ({
+      ...item,
+      modeInfo: liveMap.get(item.id) ?? null,
+    }));
+    if (topCandidates.length === 0) throw new Error('当前没有可用的歌词动画模式');
+
+    const validCandidateIds = new Set(ranked.map((item) => item.id));
     let decision;
-    if (values.economy && decisive && !force && !avoid) {
-      decision = { mode: top[0].id, params: {}, reason: '本地打分明显领先，省去第 2 步', confidence: brief.confidence };
+
+    if (values.economy && decisive && !force && !avoid && !recalibrate) {
+      const primary = topCandidates[0];
+      const alt = topCandidates.find((c) => c.id !== primary.id) ?? null;
+      decision = {
+        mode: primary.id,
+        params: {},
+        fx: {},
+        intensity: clampIntensityByAxes(songAxes.pace === 'dynamic' ? 'chaotic' : (songAxes.pace === 'static' ? 'calm' : 'normal'), songAxes),
+        altMode: alt?.id ?? null,
+        altParams: {},
+        reason: '本地匹配度遥遥领先，直接选定',
+        confidence: brief.confidence,
+      };
     } else {
-      setPhase(job, 'deciding', '正在挑选模式（第 2 步）');
+      setPhase(job, 'deciding', recalibrate ? '正在按实测听感校准舞台' : '正在挑选舞台与参数（第 2 步）');
       const effects = beatFxOn()
-        ? Object.fromEntries(top.map((item) => [item.id, host.listBeatEffects(item.id)]).filter(([, ids]) => ids.length > 0))
+        ? Object.fromEntries(
+          topCandidates
+            .map((item) => [item.id, host.listBeatEffects(item.id)])
+            .filter(([, list]) => list.length > 0),
+        )
         : {};
-      const others = [
-        ...ranked.slice(3).map((item) => ({ id: item.id, label: PROFILES[item.id].name })),
-        ...unprofiled.map((id) => ({ id, label: modes.find((mode) => mode.id === id)?.label ?? id })),
-      ];
-      const { json } = await callModel(job, DECIDE_SYSTEM, buildDecideUser({
-        brief,
-        title: song.title,
-        artist: song.artist,
-        candidates: top,
-        others,
-        previous: force ? null : (entry.d ?? null),
-        recentModes: recent.filter((mode) => modes.some((item) => item.id === mode)),
+      const topIdSet = new Set(topCandidates.map((c) => c.id));
+      const others = ranked
+        .filter((item) => !topIdSet.has(item.id))
+        .map((item) => ({ id: item.id, label: nameOf(item.id) }));
+
+      const messages = buildDecideMessages(brief, topCandidates, others, {
+        title: song?.title ?? '',
+        artist: song?.artist ?? '',
+        previous: force || recalibrate ? null : (entry?.d ?? null),
+        recentModes: recent.filter((id) => liveMap.has(id)),
         userHint: values.userHint,
         effects,
         taste: useTaste ? { summary: summaryText(), examples: examples.map((item) => describeItem(item, nameOf)) } : null,
         avoid: avoid ? `${avoid}（${nameOf(avoid)}）` : null,
-      }));
-      const validMode = modes.some((mode) => mode.id === json?.mode) ? json.mode : null;
-      if (!validMode) log.warn(`AI 选了不存在的模式「${json?.mode}」，改用本地第一名`);
-      const mode = validMode ?? top[0].id;
+        audioSummary,
+        guardRelaxed,
+      });
+      const { json } = await callModelMessages(job, messages, signal);
+      const parsed = parseDecision(json, validCandidateIds);
+      if (!parsed.mode) log?.warn?.(`AI 返回了不可用或被屏蔽的模式「${json?.mode}」，回退至硬护栏第一名`);
+
+      const mode = parsed.mode ?? topCandidates[0].id;
+      const modeInfo = liveMap.get(mode);
+      const fallbackAlt = topCandidates.find((c) => c.id !== mode)?.id ?? ranked.find((r) => r.id !== mode)?.id ?? null;
+      const altMode = parsed.altMode && parsed.altMode !== mode ? parsed.altMode : fallbackAlt;
+      const altInfo = altMode ? liveMap.get(altMode) : null;
+
+      let reason = parsed.reason;
+      if (guardRelaxed !== 'none' && reason && !reason.includes('放宽')) {
+        reason = `${reason}（可用模式较少，已放宽筛选）`.slice(0, 60);
+      }
+
       decision = {
         mode,
-        params: sanitizeParams(mode, json?.params),
-        fx: beatFxOn() ? sanitizeEffects(json?.effects, host.listBeatEffects(mode)) : {},
-        reason: typeof json?.reason === 'string' ? json.reason : '',
-        confidence: Number(json?.confidence) || 0,
+        params: sanitizeParams(mode, parsed.params, modeInfo?.tuning ?? {}),
+        fx: beatFxOn() ? sanitizeEffects(mode, parsed.beatEffects, host.listBeatEffects(mode)) : {},
+        intensity: clampIntensityByAxes(parsed.animationIntensity, songAxes),
+        ...(altMode ? { altMode } : {}),
+        ...(altMode ? { altParams: sanitizeParams(altMode, parsed.altParams, altInfo?.tuning ?? {}) } : {}),
+        reason,
+        confidence: parsed.confidence,
       };
     }
-    decision.top = top.map((item) => ({ id: item.id, score: item.score }));
+
     job.decision = decision;
-    // Instrumental tracks are not remembered: one guess should not stick forever.
-    if (persist && values.remember && !job.instrumental) await store.saveDecision(key, decision);
+    if (persist && values.remember && !job.instrumental) {
+      await store.saveDecision(key, decision);
+      if (entry?.recal) await store.setRecalibrate(key, false);
+    }
     return decision;
   };
 
-  const decide = async (gen, { force = false, rebrief = false, avoid = null } = {}) => {
-    const target = current;
-    const { song, key } = target;
-    const entry = (await store.getSong(key)) ?? {};
-    const lines = await lyricsFor(song, key, gen);
-    if (lines === null) return;
-    target.lines = lines;
-    const decision = await think(target, {
-      song,
-      key,
-      lines,
-      durationSeconds: folium.playback.getState().duration,
-      theme: lastTheme.at >= target.startedAt ? lastTheme.theme : null,
-      entry,
-      force,
-      rebrief,
-      avoid,
-    });
-    if (gen !== generation) return; // the answer went to memory; the player has moved on
-    target.decidedBy = 'ai';
-    await applyWhenSafe(gen, target, decision, 'applied');
-    folium.ui.toast(`AI 导演：${PROFILES[decision.mode]?.name ?? decision.mode}${decision.reason ? `——${decision.reason}` : ''}`);
-    prepareNext();
-  };
+  // ------------------------------------------------------------ active song & next song
 
-  // ------------------------------------------------------------ the next song
-
-  /* The song that plays after this one, as the queue and repeat mode say. */
   const nextSong = () => {
     const playback = folium.playback;
     if (typeof playback?.getQueue !== 'function') return null;
     const queue = playback.getQueue({ limit: 1 });
-    if (queue.kind === 'stage' || queue.currentIndex < 0 || queue.length === 0) return null;
+    if (!queue || queue.kind === 'stage' || queue.currentIndex < 0 || queue.length === 0) return null;
     const loop = playback.getLoopMode?.() ?? 'off';
     if (loop === 'one') return null;
     let index = queue.currentIndex + 1;
@@ -412,21 +635,14 @@ export const createDirector = ({ folium, host, store, settings, onChange }) => {
       if (loop !== 'all') return null;
       index = 0;
     }
-    return playback.getQueue({ offset: index, limit: 1 }).items.find((item) => item.index === index)?.song ?? null;
+    return playback.getQueue({ offset: index, limit: 1 })?.items?.find((item) => item.index === index)?.song ?? null;
   };
 
-  let prepareTimer = null;
-  /* Debounced: queue edits and song changes arrive in bursts. */
   const prepareNext = (delayMs = 1500) => {
     clearTimeout(prepareTimer);
     prepareTimer = setTimeout(() => { prepare().catch(() => {}); }, delayMs);
   };
 
-  /*
-   * Decides the next song while this one plays and writes it to memory only, so
-   * the switch happens at the very start of that song (M1 field test: without
-   * it, a new song showed the previous song's mode for 10-20 s).
-   */
   const prepare = async () => {
     if (disposed) return;
     const values = settings();
@@ -435,8 +651,7 @@ export const createDirector = ({ folium, host, store, settings, onChange }) => {
       emit();
       return;
     }
-    // Only once the song on screen is settled: never two jobs for the player at once.
-    if (!current || busy || !['applied', 'remembered', 'user-memory', 'user', 'idle'].includes(current.phase)) return;
+    if (!current || busy) return;
     const song = nextSong();
     const key = songKeyOf(song);
     if (!song || key === current.key) {
@@ -445,6 +660,7 @@ export const createDirector = ({ folium, host, store, settings, onChange }) => {
       return;
     }
     if (next?.key === key && (next.promise || ['ready', 'remembered'].includes(next.phase))) return;
+
     const job = {
       song,
       key,
@@ -455,25 +671,30 @@ export const createDirector = ({ folium, host, store, settings, onChange }) => {
     };
     next = job;
     const entry = (await store.getSong(key)) ?? {};
-    if (entry.d || entry.u) {
-      job.decision = entry.u ? { mode: entry.u.mode, params: entry.u.params ?? {}, fx: entry.u.fx ?? {}, reason: '你之前手动选的模式' } : entry.d;
-      setPhase(job, 'remembered', '已经记住了，切过去会直接套用');
+    if ((entry.d || entry.u) && !entry.recal) {
+      const pref = entry.u ? { mode: entry.u.mode, params: entry.u.params ?? {}, fx: entry.u.fx ?? {}, reason: '你之前选定的模式' } : entry.d;
+      job.decision = pref;
+      setPhase(job, 'remembered', '已记住，切歌时自动防撞套用');
       return;
     }
+
     job.promise = (async () => {
-      setPhase(job, 'fetching', '正在获取歌词');
-      let lyrics;
-      try {
-        lyrics = await folium.omni.getLyrics(song);
-      } catch (error) {
-        setPhase(job, 'skipped', error?.code === 'unsupported' ? '本地歌曲拿不到歌词，播放时再决定' : '拿不到歌词，播放时再决定');
-        return;
+      let lines = [];
+      if (!entry.b) {
+        setPhase(job, 'fetching', '正在获取下一首歌词');
+        let lyrics;
+        try {
+          lyrics = await folium.omni.getLyrics(song);
+        } catch (error) {
+          setPhase(job, 'skipped', error?.code === 'unsupported' ? '本地歌曲播放时再决定' : '暂未拿到歌词，播放时再决定');
+          return;
+        }
+        if (lyrics.isPureMusic || lyrics.lines.length === 0) {
+          setPhase(job, 'skipped', '纯音乐或无歌词，播放时再决定');
+          return;
+        }
+        lines = lyrics.lines;
       }
-      if (lyrics.isPureMusic || lyrics.lines.length === 0) {
-        setPhase(job, 'skipped', '纯音乐或没有歌词，播放时再决定');
-        return;
-      }
-      const lines = lyrics.lines;
       await think(job, {
         song,
         key,
@@ -481,11 +702,13 @@ export const createDirector = ({ folium, host, store, settings, onChange }) => {
         durationSeconds: lines[lines.length - 1]?.endTime ?? 0,
         theme: null,
         entry,
+        recalibrate: Boolean(entry.recal),
+        recent: [current?.decision?.mode, ...recentModes].filter(Boolean).slice(0, 4),
       });
-      setPhase(job, 'ready', '已准备好，切过去会直接套用');
+      setPhase(job, 'ready', '已提前准备好，切过去直接套用');
     })()
       .catch((error) => {
-        log.warn('提前准备下一首失败', { message: String(error?.message ?? error) });
+        log?.warn?.('提前准备下一首失败', { message: String(error?.message ?? error) });
         setPhase(job, 'error', String(error?.message ?? error));
       })
       .finally(() => {
@@ -495,23 +718,149 @@ export const createDirector = ({ folium, host, store, settings, onChange }) => {
     await job.promise;
   };
 
-  const run = (gen, options) => {
-    busy = decide(gen, options)
-      .catch((error) => {
-        log.warn('决策失败', { message: String(error?.message ?? error) });
-        if (gen !== generation) return;
-        setPhase(current, ['no-key', 'no-config'].includes(error?.code) ? error.code : 'error', String(error?.message ?? error));
+  const runDecision = (gen, options = {}) => {
+    decideAbort?.abort();
+    const controller = new AbortController();
+    decideAbort = controller;
+    const target = current;
+
+    const thinkingTask = (async () => {
+      const { song, key } = target;
+      const entry = (await store.getSong(key)) ?? {};
+      let lines = [];
+      if (!entry.b || options.rebrief) {
+        lines = await lyricsFor(song, key, gen);
+        if (lines === null) return null;
+      } else {
+        lines = lastLyrics.key === key ? lastLyrics.lines : folium.lyrics.getLines();
+      }
+      target.lines = lines;
+      return think(target, {
+        song,
+        key,
+        lines,
+        durationSeconds: folium.playback.getState().duration,
+        theme: lastTheme.at >= target.startedAt ? lastTheme.theme : null,
+        entry,
+        ...options,
+        signal: controller.signal,
+      });
+    })();
+
+    // `busy` ONLY covers the LLM thinking stage — released before `applyWhenSafe`!
+    const tracked = thinkingTask.finally(() => {
+      if (busy === tracked) busy = null;
+    });
+    busy = tracked;
+
+    return tracked
+      .then(async (decision) => {
+        if (!decision || gen !== generation || disposed) return;
+        target.decidedBy = options.recalibrate ? 'recalibrated' : 'ai';
+        prepareNext();
+        const applied = await applyWhenSafe(gen, target, decision, 'applied');
+        if (applied && gen === generation && !target.userOverrodeMode) {
+          folium.ui?.toast?.(`AI 导演：${nameOf(decision.mode)}${decision.reason ? `——${decision.reason}` : ''}`);
+        }
       })
-      .finally(() => { busy = null; });
-    return busy;
+      .catch((error) => {
+        if (error?.name === 'AbortError' || error?.aborted || gen !== generation) return;
+        log?.warn?.('决策失败', { message: String(error?.message ?? error) });
+        setPhase(target, ['no-key', 'no-config'].includes(error?.code) ? error.code : 'error', String(error?.message ?? error));
+      });
   };
 
-  // ------------------------------------------------------------ events
+  /** Minimalist 3-state remembered-song playback router (`locked` / `remembered` / `anti-repeat`). */
+  const routeRememberedSong = (entry, liveModes) => {
+    const liveMap = new Map(liveModes.map((m) => [m.id, m]));
+    const castingPrefs = catalog.getCasting().prefs ?? {};
+    const isUsable = (id, ignoreBan = false) => Boolean(id && liveMap.has(id) && (ignoreBan || castingPrefs[id]?.status !== 'ban'));
+
+    const locked = Boolean(entry.locked);
+    const base = entry.u
+      ? {
+        mode: entry.u.mode,
+        params: entry.u.params ?? {},
+        fx: entry.u.fx ?? {},
+        intensity: entry.u.intensity ?? entry.d?.intensity ?? 'normal',
+        altMode: entry.d?.altMode ?? (entry.d?.mode && entry.d.mode !== entry.u.mode ? entry.d.mode : null),
+        altParams: entry.d?.altMode ? (entry.d?.altParams ?? {}) : (entry.d?.mode !== entry.u.mode ? (entry.d?.params ?? {}) : {}),
+        reason: '你之前选定的模式',
+        confidence: 1,
+      }
+      : entry.d;
+
+    if (!base?.mode || !isUsable(base.mode, locked)) return null;
+
+    // State 1: Locked -> always play preferred mode, even if colliding
+    if (locked) {
+      return { plan: base, phase: 'locked', decidedBy: 'locked', swapped: false };
+    }
+
+    const lastPlayed = recentModes[0] ?? null;
+    // State 2: Unlocked and no collision with just-played song
+    if (!lastPlayed || base.mode !== lastPlayed) {
+      return {
+        plan: base,
+        phase: 'remembered',
+        decidedBy: entry.u ? 'user-memory' : 'memory',
+        swapped: false,
+      };
+    }
+
+    // State 3: Unlocked and colliding with just-played mode -> 0-cost slide!
+    if (base.altMode && base.altMode !== lastPlayed && isUsable(base.altMode, false)) {
+      const altInfo = liveMap.get(base.altMode);
+      return {
+        plan: {
+          mode: base.altMode,
+          params: sanitizeParams(base.altMode, base.altParams ?? {}, altInfo?.tuning ?? {}),
+          fx: {},
+          intensity: base.intensity,
+          reason: `防撞车，临时换了个同风格（原首选：${nameOf(base.mode)}）`,
+          confidence: base.confidence ?? 0.85,
+        },
+        phase: 'anti-repeat',
+        decidedBy: 'anti-repeat',
+        swapped: true,
+        primaryMode: base.mode,
+      };
+    }
+
+    const localCandidate = (current?.ranked ?? []).find((r) => r.id !== lastPlayed && isUsable(r.id, false))
+      ?? liveModes.find((m) => m.id !== lastPlayed && isUsable(m.id, false));
+    if (localCandidate) {
+      return {
+        plan: {
+          mode: localCandidate.id,
+          params: {},
+          resetFromSnapshot: true,
+          fx: {},
+          intensity: base.intensity,
+          reason: `防撞车，临时换了个同风格（原首选：${nameOf(base.mode)}）`,
+          confidence: base.confidence ?? 0.8,
+        },
+        phase: 'anti-repeat',
+        decidedBy: 'anti-repeat',
+        swapped: true,
+        primaryMode: base.mode,
+      };
+    }
+
+    return { plan: base, phase: 'remembered', decidedBy: 'memory', swapped: false };
+  };
+
+  // ------------------------------------------------------------ event handlers
 
   const onSong = async (song) => {
-    if (settleTimer) settleSwitch(current).catch(() => {}); // the song ends before the switch settled: it still counts
+    if (settleTimer) settleSwitch(current).catch(() => {});
+    decideAbort?.abort();
+    manualTuneAbort?.abort();
     generation += 1;
+    applyToken += 1;
     const gen = generation;
+
+    probe.onSongChange(song);
     const key = songKeyOf(song);
     current = song ? {
       song,
@@ -519,85 +868,335 @@ export const createDirector = ({ folium, host, store, settings, onChange }) => {
       startedAt: performance.now(),
       phase: 'idle',
       message: '',
+      locked: false,
       usage: { calls: 0, input: 0, output: 0, cached: 0, cost: 0 },
-      userOverrode: false,
+      userOverrodeMode: false,
+      userOverrodeIntensity: false,
+      audioFp: null,
+      usedRealAudio: false,
+      antiRepeatSwapped: false,
     } : null;
-    if (!current) return emit();
-    if (!host.available()) return setPhase(current, 'error', '这个版本的 Folia 没有 folium.visualizer：需要 Folium 1.8 或更新');
 
-    // The next-song job may be working on this very song: wait for it rather than pay twice.
+    if (!current) {
+      emit();
+      return;
+    }
+    if (!host.available()) {
+      setPhase(current, 'error', '需要 Folia 0.8.0+（Folium 2 / 1.8+）的公开歌词舞台接口');
+      return;
+    }
+
+    recentModes = await store.getRecentModes();
+
     if (next?.key === key && next.promise) {
       setPhase(current, 'waiting-prepare', '这首歌正在提前准备中，马上好');
       await next.promise;
       if (gen !== generation) return;
     }
+
     const entry = await store.getSong(key);
     if (gen !== generation) return;
+
     current.brief = entry?.b ?? null;
-    current.ranked = rankForPanel(current.brief);
-    if (entry?.u && settings().remember) {
-      current.decision = { mode: entry.u.mode, params: entry.u.params ?? {}, fx: entry.u.fx ?? {}, reason: '你之前为这首歌手动选的模式', confidence: 1 };
-      current.decidedBy = 'user-memory';
-      await applyWhenSafe(gen, current, current.decision, 'user-memory');
-      prepareNext();
+    current.audioFp = entry?.a ?? null;
+    current.locked = Boolean(entry?.locked);
+    current.ranked = rankForPanel(current.brief, current.audioFp);
+
+    if (entry?.recal && entry?.b && settings().autoDecide) {
+      setPhase(current, 'deciding', '上次听完发现节奏反差，正在自动校准舞台');
+      await runDecision(gen, { recalibrate: true });
       return;
     }
-    if (entry?.d && settings().remember) {
-      current.decision = entry.d;
-      current.decidedBy = 'memory';
-      current.prepared = next?.key === key && next.phase === 'ready';
-      await applyWhenSafe(gen, current, entry.d, 'remembered');
-      prepareNext();
+
+    if ((entry?.u || entry?.d) && settings().remember) {
+      const liveModes = syncCatalogModes();
+      const routed = routeRememberedSong(entry, liveModes);
+      if (routed) {
+        current.decision = routed.plan;
+        current.decidedBy = routed.decidedBy;
+        current.antiRepeatSwapped = routed.swapped;
+        current.primaryMode = routed.primaryMode ?? routed.plan.mode;
+        current.prepared = next?.key === key && next.phase === 'ready';
+        prepareNext();
+        await applyWhenSafe(gen, current, routed.plan, routed.phase);
+        return;
+      }
+    }
+
+    if (!settings().autoDecide) {
+      setPhase(current, 'idle', '自动决策已关闭');
       return;
     }
-    if (!settings().autoDecide) return setPhase(current, 'idle', '自动决策已关闭');
     setPhase(current, 'waiting-lyrics', '等歌词加载');
-    run(gen, {});
+    await runDecision(gen, {});
   };
 
   const onModeChanged = (mode, origin) => {
     if (!current || host.isOwnWrite(origin)) return;
-    if (origin?.kind === 'mod') { // another mod took over: step back, but it is not the user's taste
-      current.userOverrode = true;
-      setPhase(current, 'user', `模组 ${origin.modId} 换成了 ${PROFILES[mode]?.name ?? mode}，本首不再自动切换`);
+    if (origin?.kind === 'mod') {
+      current.userOverrodeMode = true;
+      applyToken += 1;
+      setPhase(current, 'user', `模组 ${origin.modId} 切换到了 ${nameOf(mode)}，本首不再自动切模式`);
       return;
     }
-    if (performance.now() - current.startedAt < USER_CHANGE_GRACE_MS) return;
-    current.userOverrode = true;
+    if (performance.now() - current.startedAt < userChangeGraceMs) return;
+    current.userOverrodeMode = true;
     current.userMode = mode;
+    applyToken += 1;
+    store.pushRecentMode(mode).then((list) => { recentModes = list; }).catch(() => {});
     if (settings().remember) store.saveUserChoice(current.key, mode).catch(() => {});
-    setPhase(current, 'user', `你手动换成了 ${PROFILES[mode]?.name ?? mode}，本首不再自动切换`);
+    setPhase(current, 'user', `你手动换成了 ${nameOf(mode)}`);
     prepareNext();
     const target = current;
     clearTimeout(settleTimer);
-    settleTimer = setTimeout(() => { settleSwitch(target).catch(() => {}); }, SETTLE_MS);
+    settleTimer = setTimeout(() => { settleSwitch(target).catch(() => {}); }, settleMs);
+  };
+
+  const onAnimationIntensityChanged = (_intensity, origin) => {
+    if (!current || host.isOwnWrite(origin)) return;
+    if (performance.now() - current.startedAt < userChangeGraceMs && origin?.kind !== 'user') return;
+    // Independent dimension yielding: only stops overwriting intensity on this song!
+    current.userOverrodeIntensity = true;
+    emit();
+  };
+
+  const importPastChoices = async () => {
+    for (const key of (await store.keys()).slice().reverse()) {
+      const entry = await store.getSong(key);
+      if (!entry?.u?.mode || !entry.b) continue;
+      const from = entry.d?.mode && entry.d.mode !== entry.u.mode ? entry.d.mode : null;
+      taste = addFeedback(taste, { k: key, t: '', ...briefPrint(entry.b), kind: 'switch', from, to: entry.u.mode, at: entry.u.at });
+    }
+    await store.saveTaste(taste).catch(() => {});
+  };
+
+  // ------------------------------------------------------------ user actions
+
+  const decideNow = async ({ force = false, rebrief = false, avoid = null } = {}) => {
+    if (!current) return '现在没有在播放的歌';
+    if (busy) return '正在思考中，请稍候';
+    if (force && !rebrief && !avoid && aiPickOf(current)) {
+      await remember(current, 'redo', { from: aiPickOf(current) });
+    }
+    if (force) {
+      await store.forgetDecision(current.key);
+      current.locked = false;
+      current.userOverrodeMode = false;
+      current.userOverrodeIntensity = false;
+      current.userMode = null;
+    } else {
+      const entry = await store.getSong(current.key);
+      if (entry?.d || entry?.u) {
+        const routed = routeRememberedSong(entry, syncCatalogModes());
+        if (routed) {
+          current.decision = routed.plan;
+          await applyWhenSafe(generation, current, routed.plan, routed.phase);
+          return '已套用记住的选择';
+        }
+      }
+    }
+    await runDecision(generation, { force, rebrief, avoid });
+    return current.phase === 'applied' ? '已完成' : (current.message || current.phase);
+  };
+
+  const chooseMode = async (mode) => {
+    if (!current) return '现在没有在播放的歌';
+    const modeInfo = host.infoOf(mode);
+    if (!modeInfo) return `当前没有这个模式：${mode}`;
+
+    const target = current;
+    const from = aiPickOf(target);
+    const prevMode = host.getMode();
+
+    // Cancel any pending gap-wait, in-flight decision, or earlier manual tune immediately!
+    applyToken += 1;
+    decideAbort?.abort();
+    manualTuneAbort?.abort();
+    manualTuneEpoch += 1;
+    const myEpoch = manualTuneEpoch;
+    const controller = new AbortController();
+    manualTuneAbort = controller;
+
+    // Immediate synchronous mode switch (zero busy gating!)
+    host.setMode(mode);
+    clearTimeout(settleTimer);
+    settleTimer = null;
+    target.userOverrodeMode = true;
+    target.userMode = mode;
+    target.tasteRecorded = mode;
+    setPhase(target, 'user', `你换成了 ${nameOf(mode)}`);
+
+    recentModes = await store.pushRecentMode(mode).catch(() => recentModes);
+    if (settings().remember) await store.saveUserChoice(target.key, mode).catch(() => {});
+    if (from && from !== mode) await remember(target, 'switch', { from, to: mode });
+    prepareNext();
+
+    const tuned = await tuneManual(target, mode, myEpoch, controller.signal, prevMode);
+    if (myEpoch !== manualTuneEpoch) return `已换成 ${nameOf(mode)}`;
+    const notes = [];
+    if (tuned) notes.push('已按这首歌调好参数');
+    if (from && from !== mode && settings().learnTaste) notes.push('已记入口味');
+    return `已换成 ${nameOf(mode)}${notes.length ? `，${notes.join('，')}` : ''}`;
+  };
+
+  const toggleLockCurrent = async () => {
+    if (!current?.key) return '现在没有在播放的歌';
+    const nextLocked = !current.locked;
+    const entry = await store.getSong(current.key);
+    if (nextLocked && !entry?.u && !entry?.d) {
+      const curMode = current.userMode ?? current.decision?.mode ?? host.getMode();
+      if (curMode) await store.saveUserChoice(current.key, curMode);
+    }
+    await store.setLocked(current.key, nextLocked);
+    current.locked = nextLocked;
+    if (nextLocked) {
+      current.phase = 'locked';
+      current.message = '已锁定，连播也不会临时换走';
+    } else if (current.phase === 'locked') {
+      current.phase = 'remembered';
+      current.message = '已取消锁定，恢复防撞车保护';
+    }
+    emit();
+    return nextLocked ? '已锁定这首歌的模式' : '已取消锁定（仍保留首选记忆）';
+  };
+
+  const feedback = async (verdict) => {
+    if (!current?.decision && !current?.userMode) return '这首歌还没有选定模式';
+    if (busy) return '正在思考中，请稍候';
+    const mode = current.userMode ?? current.decision?.mode;
+    if (verdict === 'up') {
+      current.liked = mode;
+      return (await remember(current, 'up', { to: mode }))
+        ? `已记下：${nameOf(mode)} 适合这类歌`
+        : '没有记下（口味学习已关闭，或这首歌还没有简报）';
+    }
+    await remember(current, 'down', { from: mode });
+    await store.forgetDecision(current.key);
+    current.locked = false;
+    current.userOverrodeMode = false;
+    current.userMode = null;
+    await runDecision(generation, { force: true, avoid: mode });
+    return current.phase === 'applied' ? `已换成 ${nameOf(current.decision.mode)}` : (current.message || current.phase);
+  };
+
+  const setCastingPref = async (modeId, patch) => {
+    const cur = await store.getCasting();
+    const prev = cur.prefs[modeId] ?? {};
+    const nextPref = { ...prev, ...patch };
+    if (nextPref.status === 'normal') delete nextPref.status;
+    if (typeof nextPref.note === 'string') {
+      nextPref.note = nextPref.note.trim().slice(0, 80);
+      if (!nextPref.note) delete nextPref.note;
+    }
+    if (!nextPref.pace) delete nextPref.pace;
+    if (!nextPref.valence) delete nextPref.valence;
+
+    const nextPrefs = { ...cur.prefs };
+    if (Object.keys(nextPref).length === 0) delete nextPrefs[modeId];
+    else nextPrefs[modeId] = nextPref;
+
+    const saved = await store.saveCasting({ ...cur, prefs: nextPrefs });
+    catalog.setCasting(saved);
+    if (current?.brief) current.ranked = rankForPanel(current.brief, current.audioFp);
+    emit();
+    return '已更新选角偏好';
+  };
+
+  const setCastingStrategy = async (strategy) => {
+    const cur = await store.getCasting();
+    const saved = await store.saveCasting({ ...cur, strategy });
+    catalog.setCasting(saved);
+    if (current?.brief) current.ranked = rankForPanel(current.brief, current.audioFp);
+    emit();
+    return '已切换选角倾向';
+  };
+
+  const importLegacyData = async () => {
+    const picked = await pickAndReadLegacyFile(folium);
+    if (!picked.ok) {
+      return picked.reason === 'cancelled' ? '已取消导入' : `无法读取文件（${picked.reason}）`;
+    }
+    const parsed = parseLegacyData(picked.raw);
+    if (!parsed) return '文件格式不对或已损坏，未导入任何数据';
+    const liveIds = new Set(syncCatalogModes().map((m) => m.id));
+    const res = await mergeLegacyIntoStore(store, parsed, liveIds);
+    taste = normalizeTaste(await store.getTaste());
+    await catalog.init();
+    recentModes = await store.getRecentModes();
+    if (current?.brief) current.ranked = rankForPanel(current.brief, current.audioFp);
+    emit();
+    return `导入完成：补入 ${res.addedSongs} 首歌记忆`
+      + (res.mergedTaste ? `、${res.mergedTaste} 条口味` : '')
+      + (res.mergedProfiles ? `、${res.mergedProfiles} 个模组画像` : '')
+      + (res.skippedDead ? `（自动忽略 ${res.skippedDead} 首已卸载模式）` : '');
+  };
+
+  const restoreSnapshot = async () => {
+    const saved = await store.getSnapshot();
+    if (!saved) return '还没有改动过你的设置';
+    applyToken += 1;
+    await host.restore(saved);
+    await store.clearSnapshot();
+    if (current) {
+      current.userOverrodeMode = true;
+      current.userOverrodeIntensity = true;
+    }
+    emit();
+    return '已恢复原来的模式、参数与动效强度';
+  };
+
+  const getAudioBadgeState = () => {
+    if (!current) return 'lyrics-only';
+    if (current.audioFp || current.usedRealAudio) return 'calibrated';
+    const live = probe.getLiveStatus(current.key);
+    if (settings().audioProbe !== false && live.collecting) return 'listening';
+    return 'lyrics-only';
+  };
+
+  const stop = () => {
+    disposed = true;
+    generation += 1;
+    applyToken += 1;
+    decideAbort?.abort();
+    manualTuneAbort?.abort();
+    clearTimeout(prepareTimer);
+    clearTimeout(settleTimer);
   };
 
   return {
-    /** What the developer-only evaluator (src/evaluate.mjs) runs on. */
+    modeCatalog: catalog,
+    audioProbe: probe,
     forEvaluation: () => ({ think, endpoint, emit, isDisposed: () => disposed }),
+    onRender: (fn) => {
+      renderListeners.add(fn);
+      return () => renderListeners.delete(fn);
+    },
     start: async () => {
-      totals = { ...totals, ...((await store.get('stats')) ?? {}) };
-      recentModes = (await store.get('recent')) ?? [];
-      const storedTaste = await store.get('taste');
+      totals = await store.getStats();
+      recentModes = await store.getRecentModes();
+      await catalog.init();
+      syncCatalogModes();
+      const storedTaste = await store.getTaste();
       taste = normalizeTaste(storedTaste);
       if (storedTaste === undefined || storedTaste === null) await importPastChoices().catch(() => {});
       const lines = folium.lyrics.getLines();
       const { song } = folium.playback.getState();
       if (song && lines.length > 0) lastLyrics = { key: songKeyOf(song), lines };
+      maybeBackgroundDescribeMods();
       await onSong(song);
     },
-    onSongChanged: (song) => onSong(song).catch((error) => log.warn('换歌处理出错', { message: String(error?.message ?? error) })),
+    stop,
+    dispose: stop,
+    onSongChanged: (song) => onSong(song).catch((error) => log?.warn?.('换歌处理出错', { message: String(error?.message ?? error) })),
     onLyricsLoaded: (song, lines) => { lastLyrics = { key: songKeyOf(song), lines: lines ?? [] }; },
     onThemeChanged: (theme) => { lastTheme = { theme, at: performance.now() }; },
     onModeChanged,
-    /** The queue or repeat mode changed: the next song may be another one now. */
+    onAnimationIntensityChanged,
     onQueueChanged: () => prepareNext(),
-    /** A key or a setting was just saved: pick up where missing setup stopped this song. */
     onSetupChanged: () => {
-      if (['no-key', 'no-config'].includes(current?.phase) && !busy) run(generation, {});
+      maybeBackgroundDescribeMods();
+      if (['no-key', 'no-config'].includes(current?.phase) && !busy) runDecision(generation, {});
     },
-    /** "测试连接": model list + one tiny call, with the settings as they are now. */
     testConnection: async () => {
       const config = await endpoint().catch((error) => {
         if (error?.code === 'no-config' && !settings().model && baseUrlFor(settings())) return null;
@@ -613,82 +1212,56 @@ export const createDirector = ({ folium, host, store, settings, onChange }) => {
       if (config && report.chat) await rememberCompat(config, report.chat.compat);
       return report;
     },
-    /** Commands. `force` ignores the remembered pick; `rebrief` redoes step 1 too. */
-    decideNow: async ({ force = false, rebrief = false, avoid = null } = {}) => {
-      if (!current) return '现在没有在播放的歌';
-      if (busy) return '正在决策中，请稍候';
-      // "Pick again" on the AI's own pick, without saying why: a weak no.
-      if (force && !rebrief && !avoid && aiPickOf(current)) await remember(current, 'redo', { from: aiPickOf(current) });
-      if (force) {
-        await store.forgetDecision(current.key);
-        current.userOverrode = false;
-      } else {
-        const entry = await store.getSong(current.key);
-        if (entry?.d) {
-          await applyWhenSafe(generation, current, entry.d, 'remembered');
-          return '已套用记住的选择';
-        }
-      }
-      await run(generation, { force, rebrief, avoid });
-      return current.phase === 'applied' ? '已完成' : current.message || current.phase;
-    },
-    /** 👍 / 👎 on what shows now. 👎 also picks another mode for this song right away. */
-    feedback: async (verdict) => {
-      if (!current?.decision) return '这首歌还没有选择';
-      if (busy) return '正在决策中，请稍候';
-      const mode = current.userMode ?? current.decision.mode;
-      if (verdict === 'up') {
-        current.liked = mode;
-        return (await remember(current, 'up', { to: mode })) ? `已记下：${nameOf(mode)} 适合这类歌` : '没有记下（口味学习已关闭，或这首歌还没有简报）';
-      }
-      await remember(current, 'down', { from: mode });
-      await store.forgetDecision(current.key);
-      current.userOverrode = false;
-      current.userMode = null;
-      await run(generation, { force: true, avoid: mode });
-      return current.phase === 'applied' ? `已换成 ${nameOf(current.decision.mode)}` : current.message || current.phase;
-    },
-    /** The user picked `mode` in the panel: it shows at once, becomes this song's choice and a taste record. */
-    chooseMode: async (mode) => {
-      if (!current) return '现在没有在播放的歌';
-      if (busy) return '正在决策中，请稍候';
-      if (!host.listModes().some((item) => item.id === mode)) return `现在没有这个模式：${mode}`;
-      const target = current;
-      const from = aiPickOf(target);
-      await ensureSnapshot();
-      host.setMode(mode); // marked as our own write, so onModeChanged does not count it twice
-      clearTimeout(settleTimer);
-      settleTimer = null;
-      target.userOverrode = true;
-      target.userMode = mode;
-      target.tasteRecorded = mode;
-      if (settings().remember) await store.saveUserChoice(target.key, mode).catch(() => {});
-      if (from !== mode) await remember(target, 'switch', { from, to: mode });
-      setPhase(target, 'user', `你换成了 ${nameOf(mode)}，本首不再自动切换`);
-      prepareNext();
-      busy = tuneManual(target, mode).finally(() => { busy = null; });
-      const tuned = await busy;
-      const notes = [];
-      if (tuned) notes.push('AI 已按这首歌调好参数');
-      if (from && from !== mode && settings().learnTaste) notes.push('已记进口味');
-      return `已换成 ${nameOf(mode)}${notes.length ? `，${notes.join('，')}` : ''}`;
-    },
+    decideNow,
+    repickMode: () => decideNow({ force: true }),
+    rebriefSong: () => decideNow({ force: true, rebrief: true }),
+    chooseMode,
+    toggleLockCurrent,
+    feedback,
+    restoreSnapshot,
+    restore: restoreSnapshot,
+    redescribeMods: (opts) => redescribeMods({ force: true, ...opts }),
+    setCastingPref,
+    setCastingStrategy,
+    importLegacyData,
     getTaste: () => ({ items: taste.items, summary: summaryText() }),
     clearTaste: async () => {
       taste = emptyTaste();
-      await store.set('taste', taste);
+      await store.saveTaste(taste);
       emit();
       return '已清除口味记录';
     },
-    restore: async () => {
-      const saved = await store.get('snapshot');
-      if (!saved) return '还没有改动过你的设置';
-      await host.restore(saved);
-      await store.set('snapshot', null);
-      if (current) current.userOverrode = true; // do not switch again for this song
-      return '已恢复原来的模式与参数';
+    getState: () => {
+      const liveModes = syncCatalogModes();
+      const casting = catalog.getCasting();
+      const modes = liveModes.map((m) => {
+        const prof = catalog.profileOf(m);
+        const pref = casting.prefs?.[m.id] ?? {};
+        return {
+          id: m.id,
+          label: catalog.labelOf(m),
+          kind: m.kind,
+          source: prof.source,
+          baseSource: prof.baseSource ?? prof.source,
+          pace: prof.pace,
+          valence: prof.valence,
+          status: pref.status ?? 'normal',
+          note: pref.note ?? '',
+        };
+      });
+      return {
+        current: current ? { ...current, audioBadge: getAudioBadgeState() } : null,
+        next,
+        totals,
+        recentModes,
+        busy: Boolean(busy),
+        describingMods,
+        beat: host.beatMode(),
+        intensity: host.getAnimationIntensity(),
+        intensitySupported: host.capabilities().animationIntensity,
+        casting,
+        modes,
+      };
     },
-    getState: () => ({ current, next, totals, recentModes, beat: host.beatMode() }),
-    dispose: () => { disposed = true; generation += 1; clearTimeout(prepareTimer); clearTimeout(settleTimer); },
   };
 };

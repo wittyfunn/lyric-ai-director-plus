@@ -10,7 +10,8 @@ import { buildSongContext, cleanLines, markChorus, songKeyOf } from '../src/song
 import { rankModes, inferSongAxes, pickTopCandidates } from '../src/ranker.mjs';
 import { BRIEF_SYSTEM, buildBriefUser, buildBriefMessages, parseBrief, DECIDE_SYSTEM, buildDecideUser, buildDecideMessages, parseDecision, TUNE_SYSTEM, buildTuneUser, buildManualTuneMessages } from '../src/prompts.mjs';
 import { readHostAnalysis, createAudioProbe, detectContradiction, summarizeAudioFingerprint } from '../src/audio-probe.mjs';
-import { isSafeMoment } from '../src/director.mjs';
+import { isSafeMoment, createDirector } from '../src/director.mjs';
+import { parseLegacyData, mergeLegacyIntoStore, pickAndReadLegacyFile } from '../src/import.mjs';
 import { addFeedback, briefPrint, similarity, tasteBias, similarExamples, tasteSummary, describeItem, emptyTaste, TASTE_MAX } from '../src/taste.mjs';
 import { chatJson, listModels, usageOf } from '../src/llm.mjs';
 import { endpointUrl, thinkingMethodFor, baseUrlFor, isLocalUrl, THINKING_OFF, PROVIDERS } from '../src/providers.mjs';
@@ -914,14 +915,275 @@ test('tuning prompt: only the chosen mode, its knobs and its beat effects', () =
   assert.ok(TUNE_SYSTEM.includes('模式不能改') && TUNE_SYSTEM.includes('"params"') && !TUNE_SYSTEM.includes('"mode"'));
 });
 
-test('safe moments: before the first line and in real gaps only', () => {
-  const timed = cleanLines(lyrics);
-  assert.equal(isSafeMoment(timed, 5), true); // before first line at 10s
-  assert.equal(isSafeMoment(timed, 11), false); // inside a line
-  assert.equal(isSafeMoment(timed, 13.0), false); // 0.5 s gap between 12.5 and 13
-  assert.equal(isSafeMoment(timed, 23), true); // 21.5 -> 30 gap
-  assert.equal(isSafeMoment(timed, 29.5), false); // too close to next line
-  assert.equal(isSafeMoment([], 100), true);
+test('safe moments: line-boundary window (before first line, 0.35s short gaps, early next-line start, after last line)', () => {
+  const shortGapLines = [
+    { startTime: 10, endTime: 12.5, fullText: '第一句主歌', words: [] },
+    { startTime: 12.85, endTime: 15.5, fullText: '第二句主歌（仅 0.35s 间隙）', words: [] },
+    { startTime: 18, endTime: 21, fullText: '第三句主歌', words: [] },
+  ];
+  assert.equal(isSafeMoment(shortGapLines, 5), true); // well before first line
+  assert.equal(isSafeMoment(shortGapLines, 9.85), false); // 0.15s right before first line breath
+  assert.equal(isSafeMoment(shortGapLines, 11.2), false); // middle of sung line 1
+  assert.equal(isSafeMoment(shortGapLines, 12.65), true); // inside 0.35s gap (was false in 1.1.0)
+  assert.equal(isSafeMoment(shortGapLines, 13.1), true); // 0.25s into line 2 start (<= +0.35s boundary)
+  assert.equal(isSafeMoment(shortGapLines, 14.0), false); // middle of sung line 2
+  assert.equal(isSafeMoment(shortGapLines, 21.1), true); // after last line
+  assert.equal(isSafeMoment([], 100), true); // untimed / instrumental
+});
+
+test('Task 7: legacy data import (song:* + decisions:online:*), gap-fill only, dead mode pruning & malformed safety', async () => {
+  // Malformed JSON never throws (Review Focus #5)
+  assert.equal(parseLegacyData('{broken-json'), null);
+  assert.equal(parseLegacyData(null), null);
+  assert.equal(parseLegacyData('[]'), null);
+
+  const legacyPayload = JSON.stringify({
+    'song:netease:100': {
+      b: { summary: '已有老歌', tags: ['流行'], confidence: 0.8 },
+      d: { mode: 'machi', params: {}, reason: '老记忆', confidence: 0.8 },
+      u: { mode: 'miro', params: { snowNight: true }, at: 1234 },
+      locked: true, // imported u must reset locked to false per spec
+    },
+    'song:netease:101': {
+      b: { summary: '卸载模组老歌', tags: ['电子'], confidence: 0.8 },
+      d: { mode: 'mod:uninstalled-dead:stage', params: {}, reason: '死模式' },
+    },
+    'decisions:online:qq:202': {
+      mode: 'partita',
+      params: { staggerMax: 120 },
+      reason: '初代模组记录',
+      at: 5678,
+    },
+    taste: {
+      v: 1,
+      items: [
+        { k: 'netease:100', kind: 'up', to: 'miro' },
+        { k: 'netease:dead', kind: 'up', to: 'mod:uninstalled-dead:stage' },
+      ],
+    },
+    modeProfiles: {
+      'mod:huajian:stage': { label: '花笺', host: '花笺旧画像', at: 100 },
+      'mod:uninstalled-dead:stage': { label: '死模组', host: '死', at: 100 },
+    },
+  });
+
+  const parsed = parseLegacyData(legacyPayload);
+  assert.ok(parsed);
+  assert.ok(parsed.songs['netease:100']);
+  assert.ok(parsed.songs['qq:202'], 'online: prefix stripped from decisions:online:*');
+
+  const backing = new Map();
+  const store = createStore({
+    get: async (k) => (backing.has(k) ? JSON.parse(backing.get(k)) : undefined),
+    set: async (k, v) => { backing.set(k, JSON.stringify(v)); },
+    delete: async (k) => { backing.delete(k); },
+  });
+  // Seed existing local decision for netease:100 -> must NOT be overwritten!
+  await store.saveDecision('netease:100', { mode: 'sonnet', params: {}, reason: '本机最新选择', confidence: 0.95 });
+
+  const liveModes = new Set(['sonnet', 'machi', 'miro', 'partita', 'mod:huajian:stage']);
+  const report = await mergeLegacyIntoStore(store, parsed, liveModes);
+  assert.equal((await store.getSong('netease:100')).d.mode, 'sonnet', 'existing memory not overwritten');
+  assert.equal((await store.getSong('netease:100')).u, undefined, 'existing song choice not clobbered');
+  assert.equal((await store.getSong('qq:202')).d.mode, 'partita', 'missing legacy decision imported');
+  assert.equal((await store.getSong('netease:101'))?.d, undefined, 'uninstalled dead mode stripped');
+  assert.ok(report.skippedDead >= 1);
+  assert.equal(report.mergedTaste, 1, 'dead taste item skipped, live one merged');
+  assert.equal(Object.keys(await store.getModeProfiles()).includes('mod:uninstalled-dead:stage'), false);
+
+  // Also check imported u sets locked: false on fresh song
+  const parsed2 = parseLegacyData({
+    'song:netease:303': { u: { mode: 'miro', at: 1 }, locked: true },
+  });
+  await mergeLegacyIntoStore(store, parsed2, liveModes);
+  const s303 = await store.getSong('netease:303');
+  assert.equal(s303.u.mode, 'miro');
+  assert.equal(Boolean(s303.locked), false, 'imported manual record is unlocked preferred mode');
+
+  // pickAndReadLegacyFile via folium.ui.pickFile
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => ({ ok: true, text: async () => (url === 'folia-mod://legacy.json' ? '{"recent":["miro"]}' : '') });
+  try {
+    const pickedRes = await pickAndReadLegacyFile({
+      ui: { pickFile: async () => ({ url: 'folia-mod://legacy.json', name: 'legacy.json', size: 19 }) },
+    });
+    assert.equal(pickedRes.ok, true);
+    assert.match(pickedRes.raw, /miro/);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('Task 7: director timeout fallback, 3-state anti-repeat routing, rapid chooseMode epoch guard & independent yielding', async () => {
+  const backing = new Map();
+  const store = createStore({
+    get: async (k) => (backing.has(k) ? JSON.parse(backing.get(k)) : undefined),
+    set: async (k, v) => { backing.set(k, JSON.stringify(v)); },
+    delete: async (k) => { backing.delete(k); },
+  });
+  const hostState = {
+    mode: 'classic',
+    intensity: 'normal',
+    tunings: {
+      classic: { breathingFloatMultiplier: 1 },
+      machi: { cameraIntensity: 1 },
+      miro: { snowNight: false, rippleIntensity: 0.5 },
+      nebbia: { fogDensity: 0.8 },
+      partita: { staggerMax: 90 },
+    },
+  };
+  const liveModes = [
+    { id: 'classic', label: '流光', kind: 'builtin', tuning: { breathingFloatMultiplier: { type: 'number', min: 0, max: 2, step: null, defaultValue: 1 } }, beatEffects: [] },
+    { id: 'machi', label: '町景', kind: 'builtin', tuning: { cameraIntensity: { type: 'number', min: 0, max: 2, step: null, defaultValue: 1 } }, beatEffects: [] },
+    { id: 'miro', label: '米偌', kind: 'builtin', tuning: { snowNight: { type: 'boolean', defaultValue: false }, rippleIntensity: { type: 'number', min: 0, max: 2, step: null, defaultValue: 0.5 } }, beatEffects: [] },
+    { id: 'nebbia', label: '雾笺', kind: 'builtin', tuning: { fogDensity: { type: 'number', min: 0, max: 2, step: null, defaultValue: 0.8 } }, beatEffects: [] },
+    { id: 'partita', label: '云阶', kind: 'builtin', tuning: { staggerMax: { type: 'number', min: 0, max: 180, step: null, defaultValue: 90 } }, beatEffects: [] },
+  ];
+  const playState = {
+    song: { id: '1', source: 'netease', title: '连绵长句', artist: '歌手A', ref: 's1' },
+    position: 10, // permanently inside [0, 100] sung line!
+    duration: 120,
+    state: 'playing',
+  };
+  let currentLines = [{ startTime: 0, endTime: 100, fullText: '一整首不间断连绵说唱长句', words: [] }];
+  let llmHandler = async () => ({ mode: 'partita', altMode: 'machi', altParams: { cameraIntensity: 1.5 }, params: { staggerMax: 140 }, animationIntensity: 'normal', reason: '合适', confidence: 0.85 });
+
+  const mockFolium = {
+    modId: 'lyric-ai-director-plus',
+    host: { folium: { major: 2, minor: 1 } },
+    log: { info() {}, warn() {}, error() {} },
+    events: { on: () => () => {} },
+    ui: { toast() {}, pickFile: async () => null },
+    playback: {
+      getState: () => ({ ...playState }),
+      getLoopMode: () => 'off',
+      getQueue: () => ({ items: [], length: 0, currentIndex: -1, kind: 'queue', version: 'v1' }),
+    },
+    lyrics: { getLines: () => currentLines, isPureMusicText: () => false },
+    omni: { getLyrics: async () => ({ lines: currentLines, isPureMusic: false }) },
+    secrets: { get: async () => 'sk-test-key' },
+    net: {
+      fetch: async (_url, init) => {
+        const body = JSON.parse(init.body);
+        const sys = body.messages[0].content;
+        let payload;
+        if (sys.includes('音乐分析师')) {
+          payload = { summary: '舒缓叙事', pace: 'medium', valence: 'neutral', tags: ['叙事', '流行'], energy: { overall: 0.45 }, visual: { motion: 0.4, density: 0.45, warmth: 0.6, space: 0.45, story: 0.8 }, known: true, confidence: 0.85 };
+        } else {
+          payload = await llmHandler(body);
+        }
+        return {
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          text: () => JSON.stringify({ choices: [{ message: { content: JSON.stringify(payload) }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 5 } }),
+          json: () => ({ choices: [{ message: { content: JSON.stringify(payload) }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 5 } }),
+        };
+      },
+    },
+    visualizer: {
+      listModes: () => liveModes,
+      getMode: () => hostState.mode,
+      setMode: (m) => { hostState.mode = m; return { ok: true, mode: m }; },
+      getTuning: (m) => ({ ...(hostState.tunings[m] ?? {}) }),
+      setTuning: (m, p) => { hostState.tunings[m] = { ...(hostState.tunings[m] ?? {}), ...p }; return { ok: true, tuning: { ...hostState.tunings[m] }, ignored: [] }; },
+      getBeatEffects: () => ({ smartBeat: 'off', effects: [] }),
+      setBeatEffects: () => ({ ok: true, state: { smartBeat: 'off', effects: [] }, ignored: [] }),
+      getAnimationIntensity: () => hostState.intensity,
+      setAnimationIntensity: (v) => { hostState.intensity = v; return { ok: true, intensity: v }; },
+    },
+  };
+
+  const host = createHostAdapter(mockFolium);
+  const director = createDirector({
+    folium: mockFolium,
+    host,
+    store,
+    maxSafeWaitMs: 120, // short timeout injected for unit test
+    userChangeGraceMs: 20,
+    settings: () => ({
+      provider: 'openai', baseUrl: '', model: 'gpt-4o-mini', thinking: 'none', temperature: 0.3,
+      autoDecide: true, applyParams: true, beatFx: true, adjustIntensity: true,
+      audioProbe: true, describeMods: false, learnTaste: true, remember: true, prefetch: false, economy: false,
+      userHint: '', currency: '¥', priceIn: 0, priceOut: 0,
+    }),
+  });
+
+  // 1) Timeout fallback & busy decoupling: song stays mid-line, waits ~120ms (busy === false during wait!), then force-applies
+  await director.start();
+  const waitStart = performance.now();
+  while (hostState.mode !== 'partita' && performance.now() - waitStart < 1000) {
+    if (director.getState().current?.phase === 'waiting-gap') {
+      assert.equal(director.getState().busy, false, 'waiting-gap must not hold global busy lock');
+    }
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.equal(hostState.mode, 'partita', 'must force-apply after maxSafeWaitMs instead of hanging forever');
+
+  // 2) Rapid chooseMode race (Review Focus #4): machi (delayed 80ms) then 10ms later miro (fast 10ms)
+  playState.position = 105; // safe moment
+  llmHandler = async (body) => {
+    const u = body.messages[1].content;
+    if (u.includes('### machi')) {
+      await new Promise((r) => setTimeout(r, 80));
+      return { params: { cameraIntensity: 1.95 }, reason: '过期调参' };
+    }
+    await new Promise((r) => setTimeout(r, 10));
+    return { params: { snowNight: true, rippleIntensity: 1.6 }, reason: '米偌生效' };
+  };
+  const pSwap1 = director.chooseMode('machi');
+  assert.equal(hostState.mode, 'machi', 'first chooseMode switches immediately');
+  await new Promise((r) => setTimeout(r, 10));
+  const pSwap2 = director.chooseMode('miro');
+  assert.equal(hostState.mode, 'miro', 'second chooseMode switches immediately without busy rejection');
+  await Promise.all([pSwap1, pSwap2]);
+  await new Promise((r) => setTimeout(r, 90));
+  assert.equal(hostState.mode, 'miro');
+  assert.equal(hostState.tunings.machi.cameraIntensity, 1, 'stale machi background tuning silently discarded by manualTuneEpoch');
+  assert.equal(hostState.tunings.miro.snowNight, true, 'latest miro tuning applied');
+
+  // 3) 3-state remembered song anti-repeat routing
+  // Seed song 2 with primary 'miro' and altMode 'nebbia' (altParams: { fogDensity: 1.7 })
+  await store.saveBrief('netease:2', { summary: '静歌2', pace: 'static', valence: 'melancholic', tags: ['伤感'], confidence: 0.9 });
+  await store.saveDecision('netease:2', {
+    mode: 'miro', params: { snowNight: true }, altMode: 'nebbia', altParams: { fogDensity: 1.7 },
+    intensity: 'calm', reason: '静谧手写', confidence: 0.9,
+  });
+  // Currently recentModes[0] === 'miro'! Playing unlocked song 2 must collide and slide 0-cost to altMode 'nebbia' + altParams!
+  playState.song = { id: '2', source: 'netease', title: '熟歌二号', artist: '歌手B', ref: 's2' };
+  await director.onSongChanged(playState.song);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(hostState.mode, 'nebbia', 'colliding unlocked song slides 0-cost to altMode');
+  assert.equal(hostState.tunings.nebbia.fogDensity, 1.7, 'altParams applied on anti-repeat slide');
+  assert.equal(director.getState().current.phase, 'anti-repeat');
+
+  // Now lock song 2 (locked: true -> keeps preferred 'miro' even when colliding!)
+  await director.toggleLockCurrent();
+  assert.equal((await store.getSong('netease:2')).locked, true);
+  await store.pushRecentMode('miro'); // force collision on miro
+  hostState.mode = 'classic';
+  await director.onSongChanged(playState.song);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(hostState.mode, 'miro', 'locked song keeps preferred mode even on collision');
+  assert.equal(director.getState().current.phase, 'locked');
+
+  // 4) Independent dimension yielding: user manually changes animationIntensity -> blocks intensity write only, NOT mode/params!
+  playState.song = { id: '3', source: 'netease', title: '新歌三号', artist: '歌手C', ref: 's3' };
+  llmHandler = async () => {
+    await new Promise((r) => setTimeout(r, 40));
+    return { mode: 'machi', altMode: 'partita', params: { cameraIntensity: 1.4 }, animationIntensity: 'chaotic', reason: '微缩夜景', confidence: 0.9 };
+  };
+  const song3Promise = director.onSongChanged(playState.song);
+  await new Promise((r) => setTimeout(r, 10));
+  hostState.intensity = 'calm';
+  director.onAnimationIntensityChanged('calm', { kind: 'user', modId: null });
+  await song3Promise;
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(hostState.mode, 'machi', 'mode still applied despite user overriding animationIntensity');
+  assert.equal(hostState.tunings.machi.cameraIntensity, 1.4, 'params still applied');
+  assert.equal(hostState.intensity, 'calm', 'user-overridden animationIntensity preserved');
+
+  director.stop();
 });
 
 test('provider presets and URL building', () => {
