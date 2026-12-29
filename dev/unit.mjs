@@ -9,6 +9,7 @@ import { MOD_MODE_PROFILES, createModeCatalog } from '../src/mode-catalog.mjs';
 import { buildSongContext, cleanLines, markChorus, songKeyOf } from '../src/song-context.mjs';
 import { rankModes, inferSongAxes, pickTopCandidates } from '../src/ranker.mjs';
 import { BRIEF_SYSTEM, buildBriefUser, buildBriefMessages, parseBrief, DECIDE_SYSTEM, buildDecideUser, buildDecideMessages, parseDecision, TUNE_SYSTEM, buildTuneUser, buildManualTuneMessages } from '../src/prompts.mjs';
+import { readHostAnalysis, createAudioProbe, detectContradiction, summarizeAudioFingerprint } from '../src/audio-probe.mjs';
 import { isSafeMoment } from '../src/director.mjs';
 import { addFeedback, briefPrint, similarity, tasteBias, similarExamples, tasteSummary, describeItem, emptyTaste, TASTE_MAX } from '../src/taste.mjs';
 import { chatJson, listModels, usageOf } from '../src/llm.mjs';
@@ -735,6 +736,108 @@ test('Task 5: dual-axis brief prompt, primary+alt+intensity decision prompt, hal
     }),
     (err) => err.name === 'AbortError' || /取消/.test(err.message),
   );
+});
+
+test('Task 6: dual-layer audio probe (folium.analysis + 100ms throttled stageLayer + contradiction detector)', async () => {
+  const testSong = { id: '301', source: 'netease', title: '反差夜曲', artist: '某人', ref: 'r301' };
+
+  // 1) readHostAnalysis: returns null safely when folium.analysis is absent; computes BPM/impact/paceHint when cached
+  assert.equal(await readHostAnalysis({}, testSong), null);
+  assert.equal(await readHostAnalysis({ analysis: { getBeats: async () => null, getDrums: async () => null } }, testSong), null);
+
+  // 130 BPM -> beat interval ~0.4615s, high impact & kicks
+  const beatTimes = Array.from({ length: 64 }, (_, i) => i * (60 / 130));
+  const drumTimes = Array.from({ length: 80 }, (_, i) => i * 0.35);
+  const analysisRes = await readHostAnalysis({
+    analysis: {
+      getBeats: async () => ({
+        key: 'k',
+        times: beatTimes,
+        strengths: beatTimes.map(() => 0.8),
+        kinds: beatTimes.map((_, i) => (i % 4 === 0 ? 1 : 0)),
+        downbeats: beatTimes.filter((_, i) => i % 4 === 0),
+        accents: {
+          impact: beatTimes.map(() => 0.78),
+          low: beatTimes.map(() => 0.62),
+          mid: beatTimes.map(() => 0.25),
+          high: beatTimes.map(() => 0.13),
+          rhythmic: beatTimes.map(() => true),
+          pulse: beatTimes.map(() => true),
+          trackScale: 0.95,
+        },
+      }),
+      getDrums: async () => ({
+        key: 'k',
+        times: drumTimes,
+        strengths: drumTimes.map(() => 0.75),
+        kinds: drumTimes.map((_, i) => i % 3),
+      }),
+    },
+  }, testSong);
+  assert.ok(analysisRes);
+  assert.ok(analysisRes.bpm >= 128 && analysisRes.bpm <= 132, `unexpected bpm ${analysisRes.bpm}`);
+  assert.equal(analysisRes.ph, 'd');
+  assert.match(summarizeAudioFingerprint(analysisRes), /130|高能|动感/);
+
+  // 2) createAudioProbe: 100ms throttling, survives stageLayer remount on same songKey, flushes compact <60B fingerprint at >=45s
+  const flushed = [];
+  const probe = createAudioProbe({
+    enabled: () => true,
+    onFingerprintReady: (key, fp) => flushed.push({ key, fp }),
+  });
+
+  const makeCtx = (power, bass, lineIdx = 0) => ({
+    song: testSong,
+    lines: [{ startTime: 0, endTime: 10, fullText: 'v', isChorus: false }, { startTime: 10, endTime: 30, fullText: 'c', isChorus: true }],
+    isPreview: false,
+    staticMode: false,
+    isPaused: () => false,
+    getDuration: () => 200,
+    getLineIndex: () => lineIdx,
+    audio: {
+      getPower: () => power,
+      getBands: () => ({ bass, lowMid: bass * 0.8, mid: 0.4, vocal: 0.5, treble: 0.3 }),
+    },
+  });
+
+  // First mount: feed 60fps frames (~16.7ms apart) for 25 seconds (0..25000ms) -> ~250 samples
+  let frameListeners = [];
+  const fakeContainer = { style: {} };
+  const unmount1 = probe.mount(fakeContainer, {
+    ...makeCtx(0.72, 0.65, 0),
+    onFrame: (fn) => { frameListeners.push(fn); return () => {}; },
+  });
+  for (let t = 0; t < 25000; t += 16.67) {
+    frameListeners[0](t);
+  }
+  const midStatus = probe.getLiveStatus('netease:301');
+  assert.ok(midStatus.sampledSeconds >= 24.5 && midStatus.sampledSeconds <= 25.5, `throttled seconds=${midStatus.sampledSeconds}`);
+  assert.equal(probe.flushIfReady('netease:301'), null, 'not yet 45s');
+  unmount1();
+
+  // Second mount (mode switch remounts stageLayer): accumulator must NOT reset! Feed 25000..46000ms
+  frameListeners = [];
+  probe.mount(fakeContainer, {
+    ...makeCtx(0.84, 0.72, 1),
+    onFrame: (fn) => { frameListeners.push(fn); return () => {}; },
+  });
+  for (let t = 25000; t <= 46000; t += 16.67) {
+    frameListeners[0](t);
+  }
+  const fp = probe.flushIfReady('netease:301');
+  assert.ok(fp, 'fingerprint ready after 45s cumulative across remounts');
+  assert.ok(JSON.stringify(fp).length < 60, `serialized size=${JSON.stringify(fp).length}`);
+  assert.equal(fp.ph, 'd');
+  assert.equal(flushed.length, 1);
+  assert.equal(flushed[0].key, 'netease:301');
+  assert.match(summarizeAudioFingerprint(fp), /音频|能量/);
+
+  // 3) detectContradiction: static brief + 'd' audio -> true; dynamic brief + 's' audio -> true; consistent/medium -> false
+  assert.equal(detectContradiction('static', { ph: 'd' }), true);
+  assert.equal(detectContradiction('dynamic', { ph: 's' }), true);
+  assert.equal(detectContradiction('medium', { ph: 'd' }), false);
+  assert.equal(detectContradiction('dynamic', { ph: 'd' }), false);
+  assert.equal(probe.detectContradiction({ pace: 'static' }, { ph: 'd' }), true);
 });
 
 test('decision prompt carries top-3 detail and the rest as one-liners', () => {
