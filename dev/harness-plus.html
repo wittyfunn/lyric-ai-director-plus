@@ -486,11 +486,15 @@ check('听后校准生效：再次播放跳过第 1 步，仅花 1 次调用按�
   && !JSON.parse(storage.get('song:netease:5')).recal
   && document.getElementById('panel').textContent.includes('已听过校准'));
 
+check('窄侧栏舞台卡片：主视区清晰展示“防撞备选”提示，参数收进折叠区且全程无裸 JSON 串',
+  document.getElementById('panel').textContent.includes('防撞备选：隐喻（metaphor）（撞车时自动换用）')
+  && !document.getElementById('panel').textContent.includes('{"'));
+
 // 6. Rapid 3x click on panel "换成" buttons -> instant switch, earlier background tunings dropped
-const swapRows = [...document.querySelectorAll('#panel table tr')]
-  .map((tr) => ({
-    btn: [...tr.querySelectorAll('button')].find((b) => b.textContent === '换成'),
-    modeId: /（([^）]+)）/.exec(tr.textContent)?.[1] ?? null,
+const swapRows = [...document.querySelectorAll('#panel div.rank-item')]
+  .map((rowEl) => ({
+    btn: [...rowEl.querySelectorAll('button')].find((b) => b.textContent === '换成'),
+    modeId: rowEl.getAttribute?.('data-mode') ?? rowEl['data-mode'] ?? null,
   }))
   .filter((item) => item.btn && item.modeId && !item.modeId.startsWith('mod:'));
 const [swap1, swap2, swap3] = swapRows;

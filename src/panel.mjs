@@ -104,6 +104,7 @@ export const computeRenderSignature = (state, extra = {}) => {
       tn: cur.tuned ?? null,
       d: cur.decision ? {
         mode: cur.decision.mode,
+        alt: cur.decision.altMode ?? null,
         params: cur.decision.params,
         fx: cur.decision.fx,
         it: cur.decision.intensity,
@@ -139,40 +140,108 @@ const formatFxEntry = (id, value) => {
   return `${title} 开 ${value.strength ?? ''}`.trim();
 };
 
+const formatParamsReadable = (params) => Object.entries(params ?? {})
+  .map(([k, v]) => `${k}: ${typeof v === 'number' ? Number(v.toFixed(3)) : String(v)}`)
+  .join(' · ');
+
 const CSS = `
-  .ad { font: 13px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; padding: 12px; color: inherit; font-variant-numeric: tabular-nums; }
-  .ad h3 { font-size: 13px; margin: 14px 0 6px; opacity: 0.78; font-weight: 600; letter-spacing: -0.01em; }
-  .ad .song { font-size: 15px; font-weight: 600; letter-spacing: -0.02em; margin-bottom: 4px; }
-  .ad .status-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 4px 0 8px; }
-  .ad .badge { display: inline-block; padding: 1px 8px; border-radius: 999px; border: 1px solid currentColor; font-size: 12px; opacity: 0.9; }
+  .ad { display: flex; flex-direction: column; gap: 2px; font: 13px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif;
+    padding: 12px; color: inherit; font-variant-numeric: tabular-nums; }
+  .ad h3 { font-size: 12.5px; margin: 16px 0 6px; padding-top: 10px;
+    border-top: 1px solid color-mix(in srgb, currentColor 10%, transparent);
+    opacity: 0.78; font-weight: 600; letter-spacing: -0.01em; }
+  .ad .song { font-size: 15px; font-weight: 600; letter-spacing: -0.02em; margin-bottom: 2px; }
+  .ad .status-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 4px 0 6px; }
+  .ad .badge { display: inline-block; padding: 1px 8px; border-radius: 999px;
+    background: color-mix(in srgb, currentColor 11%, transparent);
+    border: 1px solid color-mix(in srgb, currentColor 16%, transparent); font-size: 12px; opacity: 0.92; }
   .ad .tag-soft { font-size: 12px; opacity: 0.72; }
+  .ad .tag-calibrated { font-size: 12px; padding: 0 7px; border-radius: 999px;
+    background: color-mix(in srgb, #10b981 15%, transparent); opacity: 0.92; }
   .ad .muted { opacity: 0.62; font-size: 12px; }
-  .ad .err { color: #ff8a80; font-size: 12px; }
-  .ad .warn { color: #ffcc80; font-size: 12px; margin: 4px 0; }
+  .ad .err { color: #e05a52; color: color-mix(in srgb, #e5534b 80%, currentColor); font-size: 12px; }
+  .ad .warn { color: #c97a16; color: color-mix(in srgb, #d98218 78%, currentColor); font-size: 12px; margin: 4px 0; }
+  .ad .stage-card { background: color-mix(in srgb, currentColor 4.5%, transparent);
+    border: 1px solid color-mix(in srgb, currentColor 10%, transparent);
+    border-radius: 10px; padding: 10px 12px; margin: 6px 0; }
+  .ad .stage-card h3.card-h3 { margin: 0 0 3px; padding-top: 0; border-top: 0; font-size: 11.5px; opacity: 0.6; }
   .ad .mode { font-size: 15px; font-weight: 600; margin: 2px 0; }
+  .ad .alt-pill { display: inline-block; margin-top: 5px; padding: 2px 8px; border-radius: 6px; font-size: 11.5px;
+    opacity: 0.84; background: color-mix(in srgb, currentColor 6%, transparent);
+    border: 1px solid color-mix(in srgb, currentColor 12%, transparent); }
+  .ad details.detail-fold { margin-top: 6px; font-size: 11.5px; }
+  .ad details.detail-fold > summary { cursor: pointer; opacity: 0.64; user-select: none; padding: 1px 0; }
+  .ad details.detail-fold > summary:hover { opacity: 0.92; }
+  .ad .detail-body { margin-top: 4px; padding: 6px 8px; border-radius: 6px;
+    background: color-mix(in srgb, currentColor 4%, transparent); overflow-wrap: anywhere; word-break: break-word; }
   .ad .row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 8px 0; }
+  .ad .stage-card .row { margin: 8px 0 0; }
+  .ad .actions-wrap { display: flex; flex-direction: column; gap: 2px; margin: 4px 0; }
+  .ad .actions-primary { margin: 4px 0 2px; }
+  .ad .actions-sub { margin: 0; gap: 4px; }
   .ad button { font: inherit; font-size: 12px; padding: 4px 10px; border-radius: 6px; cursor: pointer;
-    border: 1px solid currentColor; background: transparent; color: inherit; opacity: 0.84; white-space: nowrap;
-    transition: opacity 160ms cubic-bezier(0.22, 1, 0.36, 1), transform 160ms cubic-bezier(0.22, 1, 0.36, 1); }
-  .ad button:hover { opacity: 1; }
-  .ad button.active { opacity: 1; font-weight: 600; background: rgba(128, 128, 128, 0.18); }
-  .ad .seg { display: inline-flex; border: 1px solid currentColor; border-radius: 6px; overflow: hidden; }
-  .ad .seg button { border: 0; border-right: 1px solid rgba(128, 128, 128, 0.35); border-radius: 0; padding: 3px 8px; }
+    border: 1px solid color-mix(in srgb, currentColor 20%, transparent); background: transparent;
+    color: inherit; opacity: 0.86; white-space: nowrap;
+    transition: opacity 160ms cubic-bezier(0.22, 1, 0.36, 1), background 160ms cubic-bezier(0.22, 1, 0.36, 1), border-color 160ms cubic-bezier(0.22, 1, 0.36, 1); }
+  .ad button:hover { opacity: 1; border-color: color-mix(in srgb, currentColor 38%, transparent);
+    background: color-mix(in srgb, currentColor 8%, transparent); }
+  .ad button.active { opacity: 1; font-weight: 600;
+    border-color: color-mix(in srgb, currentColor 34%, transparent);
+    background: color-mix(in srgb, currentColor 14%, transparent); }
+  .ad button.btn-primary { font-weight: 600;
+    background: color-mix(in srgb, currentColor 7%, transparent);
+    border-color: color-mix(in srgb, currentColor 26%, transparent); }
+  .ad button.btn-sub { border-color: transparent; font-size: 11.5px; padding: 2px 6px; opacity: 0.62; }
+  .ad button.btn-sub:hover { opacity: 0.95;
+    border-color: color-mix(in srgb, currentColor 18%, transparent);
+    background: color-mix(in srgb, currentColor 6%, transparent); }
+  .ad button.btn-compact { font-size: 11.5px; padding: 2px 8px; }
+  .ad .seg { display: inline-flex; border: 1px solid color-mix(in srgb, currentColor 20%, transparent);
+    border-radius: 6px; overflow: hidden; }
+  .ad .seg button { border: 0; border-right: 1px solid color-mix(in srgb, currentColor 16%, transparent);
+    border-radius: 0; padding: 3px 8px; }
   .ad .seg button:last-child { border-right: 0; }
-  .ad table { border-collapse: collapse; width: 100%; font-size: 12px; }
-  .ad td { padding: 3px 4px; vertical-align: middle; }
-  .ad .divider { border-top: 1px solid rgba(128, 128, 128, 0.22); margin: 12px 0; }
-  .ad .guide { border: 1px dashed currentColor; border-radius: 8px; padding: 8px 10px; margin: 8px 0; font-size: 12px; }
+  .ad .axis-list { display: flex; flex-direction: column; gap: 4px; margin: 6px 0; }
+  .ad .axis-row { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+  .ad .axis-label { width: 28px; flex-shrink: 0; }
+  .ad .bar-track { flex: 1; height: 5px; border-radius: 999px;
+    background: color-mix(in srgb, currentColor 12%, transparent); overflow: hidden; }
+  .ad .bar { display: block; height: 100%; border-radius: 999px; background: currentColor; opacity: 0.62; }
+  .ad .axis-val { width: 30px; text-align: right; flex-shrink: 0; }
+  .ad .rank-list { display: flex; flex-direction: column; gap: 5px; margin: 4px 0; }
+  .ad .rank-item { padding: 5px 8px; border-radius: 7px;
+    background: color-mix(in srgb, currentColor 3.5%, transparent);
+    border: 1px solid color-mix(in srgb, currentColor 8%, transparent); }
+  .ad .rank-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .ad .rank-info { display: flex; align-items: baseline; gap: 6px; min-width: 0; overflow: hidden; }
+  .ad .rank-name { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ad .rank-score { font-size: 11.5px; flex-shrink: 0; }
+  .ad .rank-tags { font-size: 11.5px; margin-top: 2px; overflow-wrap: anywhere; }
+  .ad .guide { border: 1px dashed color-mix(in srgb, currentColor 30%, transparent);
+    border-radius: 8px; padding: 8px 10px; margin: 8px 0; font-size: 12px; }
   .ad .guide ol { margin: 4px 0 0 18px; padding: 0; }
   .ad .test { white-space: pre-wrap; font-size: 12px; margin: 6px 0; }
-  .ad .bar { display: inline-block; height: 6px; border-radius: 3px; background: currentColor; opacity: 0.58; vertical-align: middle; }
-  .ad details.casting { margin-top: 12px; border-top: 1px solid rgba(128, 128, 128, 0.24); padding-top: 8px; }
+  .ad .cost-box { margin-top: 12px; padding-top: 8px;
+    border-top: 1px solid color-mix(in srgb, currentColor 8%, transparent); font-size: 11.5px; opacity: 0.56; }
+  .ad details.casting { margin-top: 10px;
+    border-top: 1px solid color-mix(in srgb, currentColor 14%, transparent); padding-top: 8px; }
   .ad details.casting > summary { cursor: pointer; font-size: 13px; font-weight: 600; user-select: none; padding: 2px 0; }
-  .ad .cast-item { padding: 6px 0; border-bottom: 1px solid rgba(128, 128, 128, 0.14); }
-  .ad .cast-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+  .ad .cast-item { padding: 6px 0; border-bottom: 1px solid color-mix(in srgb, currentColor 10%, transparent); }
+  .ad .cast-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: nowrap; }
+  .ad .cast-title-wrap { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ad .cast-name.is-ban { opacity: 0.48; text-decoration: line-through; }
+  .ad .cast-ctrl { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
+  .ad .cast-item .seg button { padding: 2px 6px; font-size: 11.5px; opacity: 0.46; filter: grayscale(0.75); }
+  .ad .cast-item .seg button:hover { opacity: 0.85; filter: grayscale(0.15); }
+  .ad .cast-item .seg button.active { opacity: 1; filter: none; }
+  .ad .cast-item .seg button.active.is-fav { background: color-mix(in srgb, #f59e0b 20%, transparent); }
+  .ad .cast-item .seg button.active.is-normal { background: color-mix(in srgb, currentColor 12%, transparent); }
+  .ad .cast-item .seg button.active.is-ban { background: color-mix(in srgb, #ef4444 20%, transparent); }
+  .ad .cast-note-preview { font-size: 11.5px; opacity: 0.64; margin-top: 3px; overflow-wrap: anywhere; }
   .ad .cast-note { margin-top: 6px; display: flex; flex-direction: column; gap: 6px; }
+  .ad .cast-note .row input[type="text"] { flex: 1; min-width: 0; }
   .ad input[type="text"], .ad select { font: inherit; font-size: 12px; padding: 4px 8px; border-radius: 5px;
-    border: 1px solid rgba(128, 128, 128, 0.5); background: transparent; color: inherit; }
+    border: 1px solid color-mix(in srgb, currentColor 26%, transparent); background: transparent; color: inherit; }
   @media (prefers-reduced-motion: reduce) { .ad button { transition: none; } }
 `;
 
@@ -198,7 +267,7 @@ export const mountPanel = (container, ctx, arg3, arg4 = null) => {
   const style = el('style', CSS);
   const root = el('div', '', 'ad');
   const view = el('div');
-  const actions = el('div', '', 'row');
+  const actions = el('div', '', 'actions-wrap');
   const result = el('div', '', 'muted');
   const testOut = el('div', '', 'test');
   const castingDetails = el('details', '', 'casting');
@@ -250,11 +319,15 @@ export const mountPanel = (container, ctx, arg3, arg4 = null) => {
     return node;
   };
 
-  actions.append(
-    button('为这首歌决策', () => director.decideNow()),
+  const actionsPrimary = el('div', '', 'row actions-primary');
+  actionsPrimary.append(
+    button('为这首歌决策', () => director.decideNow(), 'btn-primary'),
     button('重新挑选模式', () => director.decideNow({ force: true })),
-    button('重新理解整首歌', () => director.decideNow({ force: true, rebrief: true })),
-    button('恢复原来的设置', () => (director.restoreSnapshot ? director.restoreSnapshot() : director.restore())),
+  );
+  const actionsSecondary = el('div', '', 'row actions-sub');
+  actionsSecondary.append(
+    button('重新理解整首歌', () => director.decideNow({ force: true, rebrief: true }), 'btn-sub'),
+    button('恢复原来的设置', () => (director.restoreSnapshot ? director.restoreSnapshot() : director.restore()), 'btn-sub'),
     button('测试连接', async () => {
       testOut.textContent = '测试中…';
       const report = await director.testConnection();
@@ -276,8 +349,16 @@ export const mountPanel = (container, ctx, arg3, arg4 = null) => {
       }
       testOut.textContent = lines.join('\n');
       return '测试完成';
-    }),
+    }, 'btn-sub'),
   );
+  actions.append(actionsPrimary, actionsSecondary);
+
+  const shortLabelForMode = (modeId, modesList = []) => {
+    const hit = modesList.find((m) => m.id === modeId);
+    if (hit?.label) return hit.label;
+    if (PROFILES[modeId]?.name) return PROFILES[modeId].name;
+    return modeId;
+  };
 
   const labelForMode = (modeId, modesList = []) => {
     const hit = modesList.find((m) => m.id === modeId);
@@ -306,24 +387,25 @@ export const mountPanel = (container, ctx, arg3, arg4 = null) => {
     }
 
     for (const mode of modes) {
+      const curStatus = mode.status ?? 'normal';
       const item = el('div', '', 'cast-item');
       const head = el('div', '', 'cast-head');
-      const titleWrap = el('div');
+      const titleWrap = el('div', '', 'cast-title-wrap');
       const srcBadge = SOURCE_BADGES[mode.source === 'custom' ? (mode.baseSource ?? 'custom') : mode.source] ?? '内置';
+      const nameNode = el('span', mode.label || mode.id, curStatus === 'ban' ? 'cast-name is-ban' : 'cast-name');
+      nameNode.setAttribute('title', labelForMode(mode.id, modes));
       titleWrap.append(
-        el('span', mode.label || mode.id),
+        nameNode,
         el('span', ` · ${srcBadge}`, 'muted'),
-        mode.note ? el('span', ` · “${mode.note}”`, 'muted') : null,
       );
 
-      const ctrlWrap = el('div', '', 'row');
-      ctrlWrap.style.margin = '0';
+      const ctrlWrap = el('div', '', 'cast-ctrl');
       const seg = el('div', '', 'seg');
       for (const [st, label] of [['fav', '⭐ 常用'], ['normal', '普通'], ['ban', '🚫 不用']]) {
-        const curStatus = mode.status ?? 'normal';
-        seg.append(button(label, () => director.setCastingPref(mode.id, { status: st }), curStatus === st ? 'active' : ''));
+        const segCls = curStatus === st ? `active is-${st}` : `is-${st}`;
+        seg.append(button(label, () => director.setCastingPref(mode.id, { status: st }), segCls));
       }
-      const noteToggle = el('button', expandedNoteModeId === mode.id ? '收起' : '备注');
+      const noteToggle = el('button', expandedNoteModeId === mode.id ? '收起' : '备注', 'btn-sub');
       noteToggle.type = 'button';
       noteToggle.addEventListener('click', () => {
         expandedNoteModeId = expandedNoteModeId === mode.id ? null : mode.id;
@@ -333,6 +415,10 @@ export const mountPanel = (container, ctx, arg3, arg4 = null) => {
       ctrlWrap.append(seg, noteToggle);
       head.append(titleWrap, ctrlWrap);
       item.append(head);
+
+      if (mode.note && expandedNoteModeId !== mode.id) {
+        item.append(el('div', `“${mode.note}”`, 'cast-note-preview'));
+      }
 
       if (expandedNoteModeId === mode.id) {
         const noteBox = el('div', '', 'cast-note');
@@ -454,6 +540,7 @@ export const mountPanel = (container, ctx, arg3, arg4 = null) => {
 
     const { current, next, totals, beat, intensity, modes = [] } = state;
     const modeName = (id) => labelForMode(id, modes);
+    const shortModeName = (id) => shortLabelForMode(id, modes);
     if (mainChanged) {
       lastSignature = sig;
       view.replaceChildren();
@@ -484,8 +571,9 @@ export const mountPanel = (container, ctx, arg3, arg4 = null) => {
       if (INTENSITY_LABELS[shownIntensity]) {
         statusRow.append(el('span', INTENSITY_LABELS[shownIntensity], 'tag-soft'));
       }
-      const audioLabel = AUDIO_BADGES[current.audioBadge ?? 'lyrics-only'] ?? AUDIO_BADGES['lyrics-only'];
-      statusRow.append(el('span', `· ${audioLabel}`, 'tag-soft'));
+      const audioKey = current.audioBadge ?? 'lyrics-only';
+      const audioLabel = AUDIO_BADGES[audioKey] ?? AUDIO_BADGES['lyrics-only'];
+      statusRow.append(el('span', audioKey === 'calibrated' ? audioLabel : `· ${audioLabel}`, audioKey === 'calibrated' ? 'tag-calibrated' : 'tag-soft'));
       view.append(statusRow);
 
       if (current.message) {
@@ -495,45 +583,62 @@ export const mountPanel = (container, ctx, arg3, arg4 = null) => {
         view.append(el('div', '⚠ 这个模型在“思考”，更贵也更慢：到设置里换一种“关闭思考”的方式，或换个模型', 'warn'));
       }
 
+      const stageCard = el('div', '', 'stage-card');
       const decision = current.decision;
       if (decision) {
-        view.append(el('h3', '当前舞台'));
-        view.append(el('div', modeName(decision.mode), 'mode'));
-        if (decision.reason) view.append(el('div', decision.reason));
+        stageCard.append(el('h3', '当前舞台', 'card-h3'));
+        stageCard.append(el('div', modeName(decision.mode), 'mode'));
+        if (decision.reason) stageCard.append(el('div', decision.reason));
+        if (decision.altMode && decision.altMode !== decision.mode) {
+          stageCard.append(el('div', `防撞备选：${modeName(decision.altMode)}（撞车时自动换用）`, 'alt-pill'));
+        }
 
         const applied = current.applied;
         const ownApply = applied?.mode === decision.mode ? applied : null;
         const params = ownApply?.written && Object.keys(ownApply.written).length > 0 ? ownApply.written : decision.params;
-        if (params && Object.keys(params).length > 0) {
-          view.append(el('div', `参数：${JSON.stringify(params)}`, 'muted'));
-        }
-
         const fx = ownApply?.fx && Object.keys(ownApply.fx).length > 0 ? ownApply.fx : decision.fx;
+        const detailLines = [];
+        if (params && Object.keys(params).length > 0) {
+          detailLines.push(el('div', `参数：${formatParamsReadable(params)}`, 'muted'));
+        }
         if (fx && Object.keys(fx).length > 0) {
           const text = Object.entries(fx).map(([id, val]) => formatFxEntry(id, val)).join('，');
-          view.append(el('div', `鼓点效果：${text}`, 'muted'));
+          detailLines.push(el('div', `鼓点效果：${text}`, 'muted'));
         } else if (beat && Object.keys(BEAT_EFFECTS).some((id) => id.startsWith(`${decision.mode}.`))) {
           let why;
           if (beat === 'off') why = 'Folia 的智能动感是关的，打开后（歌词样式 → 全局）AI 会一起安排';
           else if (!values.beatFx) why = '由你自己设；在设置里打开“同时调整智能动感”可交给 AI';
           else why = '这首是之前定的，没安排鼓点效果；点“重新挑选模式”可让 AI 一起安排';
-          view.append(el('div', `鼓点效果：${why}`, 'muted'));
+          detailLines.push(el('div', `鼓点效果：${why}`, 'muted'));
         }
+        for (const note of applied?.notes ?? []) detailLines.push(el('div', `· ${note}`, 'muted'));
+        if (decision.confidence) detailLines.push(el('div', `把握 ${pct(decision.confidence)}`, 'muted'));
 
-        for (const note of applied?.notes ?? []) view.append(el('div', `· ${note}`, 'muted'));
-        if (decision.confidence) view.append(el('div', `把握 ${pct(decision.confidence)}`, 'muted'));
+        if (detailLines.length > 0) {
+          const detailFold = el('details', '', 'detail-fold');
+          const detailBody = el('div', '', 'detail-body');
+          detailBody.append(...detailLines);
+          detailFold.append(el('summary', '已调参数与鼓点细节'), detailBody);
+          stageCard.append(detailFold);
+        }
 
         if (current.userMode && current.userMode !== decision.mode) {
-          view.append(el('h3', '你换成的模式'));
-          view.append(el('div', modeName(current.userMode), 'mode'));
+          stageCard.append(el('h3', '你换成的模式'));
+          stageCard.append(el('div', modeName(current.userMode), 'mode'));
           const tuned = current.tuned?.mode === current.userMode ? current.tuned : null;
-          if (tuned?.reason) view.append(el('div', tuned.reason));
+          if (tuned?.reason) stageCard.append(el('div', tuned.reason));
           const mine = applied?.mode === current.userMode && Object.keys(applied.written ?? {}).length > 0 ? applied.written : tuned?.params;
-          if (mine && Object.keys(mine).length > 0) view.append(el('div', `参数（AI 按这首歌调的）：${JSON.stringify(mine)}`, 'muted'));
-          else if (current.phase !== 'tuning') view.append(el('div', '参数：沿用这个模式现有的设置', 'muted'));
+          if (mine && Object.keys(mine).length > 0) {
+            const mineFold = el('details', '', 'detail-fold');
+            const mineBody = el('div', `参数（AI 按这首歌调的）：${formatParamsReadable(mine)}`, 'detail-body muted');
+            mineFold.append(el('summary', '已调参数细节'), mineBody);
+            stageCard.append(mineFold);
+          } else if (current.phase !== 'tuning') {
+            stageCard.append(el('div', '参数：沿用这个模式现有的设置', 'muted'));
+          }
         }
 
-        if (current.tasteUsed) view.append(el('div', `参考了 ${current.tasteUsed} 条你在相似歌上的口味记录`, 'muted'));
+        if (current.tasteUsed) stageCard.append(el('div', `参考了 ${current.tasteUsed} 条你在相似歌上的口味记录`, 'muted'));
       }
 
       const quickRow = el('div', '', 'row');
@@ -546,7 +651,8 @@ export const mountPanel = (container, ctx, arg3, arg4 = null) => {
           button('👎 不合适，换一个', () => director.feedback('down')),
         );
       }
-      view.append(quickRow);
+      stageCard.append(quickRow);
+      view.append(stageCard);
 
       const brief = current.brief;
       if (brief) {
@@ -556,18 +662,22 @@ export const mountPanel = (container, ctx, arg3, arg4 = null) => {
         if (brief.arc) view.append(el('div', `走势：${brief.arc}`, 'muted'));
         if (brief.contrast) view.append(el('div', `反差：${brief.contrast}`, 'muted'));
         if (brief.visual) {
-          const table = el('table');
+          const axisList = el('div', '', 'axis-list');
           for (const [axis, label] of Object.entries(AXES)) {
-            const value = Number(brief.visual[axis]) || 0;
-            const tr = el('tr');
+            const value = Math.max(0, Math.min(1, Number(brief.visual[axis]) || 0));
+            const row = el('div', '', 'axis-row');
+            const track = el('div', '', 'bar-track');
             const bar = el('span', '', 'bar');
-            bar.style.width = `${Math.round(value * 110)}px`;
-            const cell = el('td');
-            cell.append(bar, el('span', ` ${pct(value)}`, 'muted'));
-            tr.append(el('td', label), cell);
-            table.append(tr);
+            bar.style.width = `${Math.round(value * 100)}%`;
+            track.append(bar);
+            row.append(
+              el('span', label, 'axis-label muted'),
+              track,
+              el('span', pct(value), 'axis-val muted'),
+            );
+            axisList.append(row);
           }
-          view.append(table);
+          view.append(axisList);
         }
         view.append(el('div', `${brief.known ? '模型认识这首歌' : '按歌词与听感综合判断'}　把握 ${pct(brief.confidence)}`, 'muted'));
       }
@@ -575,23 +685,32 @@ export const mountPanel = (container, ctx, arg3, arg4 = null) => {
       if (current.ranked?.length) {
         view.append(el('h3', '本地打分（前 5，不满意可以直接换）'));
         const showing = current.userMode ?? current.decision?.mode;
-        const table = el('table');
+        const rankList = el('div', '', 'rank-list');
         for (const item of current.ranked.slice(0, 5)) {
-          const tr = el('tr');
-          const pick = el('td');
-          if (item.id === showing) pick.append(el('span', '当前', 'muted'));
-          else pick.append(button('换成', () => director.chooseMode(item.id)));
+          const itemEl = el('div', '', 'rank-item');
+          itemEl.setAttribute('data-mode', item.id);
+          const topRow = el('div', '', 'rank-top');
+          const infoWrap = el('div', '', 'rank-info');
+          const nameEl = el('span', shortModeName(item.id), 'rank-name');
+          nameEl.setAttribute('title', modeName(item.id));
+          infoWrap.append(nameEl, el('span', item.score.toFixed(3), 'rank-score muted'));
+
+          const pickWrap = el('div', '', 'rank-pick');
+          if (item.id === showing) pickWrap.append(el('span', '当前', 'muted'));
+          else pickWrap.append(button('换成', () => director.chooseMode(item.id), 'btn-compact'));
+
+          topRow.append(infoWrap, pickWrap);
+          itemEl.append(topRow);
+
           const whyFit = item.why?.fit ?? [];
           const whyAvoid = item.why?.avoid ?? [];
-          tr.append(
-            el('td', modeName(item.id)),
-            el('td', item.score.toFixed(3)),
-            el('td', [...whyFit.map((tag) => `+${tag}`), ...whyAvoid.map((tag) => `−${tag}`)].join(' '), 'muted'),
-            pick,
-          );
-          table.append(tr);
+          const whyTags = [...whyFit.map((tag) => `+${tag}`), ...whyAvoid.map((tag) => `−${tag}`)];
+          if (whyTags.length > 0) {
+            itemEl.append(el('div', whyTags.join(' '), 'rank-tags muted'));
+          }
+          rankList.append(itemEl);
         }
-        view.append(table);
+        view.append(rankList);
       }
 
       if (current.prepared) view.append(el('div', '这首歌是提前准备好的，切歌时直接套用', 'muted'));
@@ -606,16 +725,20 @@ export const mountPanel = (container, ctx, arg3, arg4 = null) => {
       }
 
       const usage = current.usage ?? { calls: 0, input: 0, output: 0, cached: 0, cost: 0 };
-      view.append(el('h3', '花费'));
-      view.append(el('div', usage.calls > 0
-        ? `本首：${usage.calls} 次调用，输入 ${usage.input}（缓存 ${usage.cached}）/ 输出 ${usage.output} token${money(usage.cost)}`
-        : '本首：0 次调用', 'muted'));
+      const costBox = el('div', '', 'cost-box');
+      costBox.append(el('div', usage.calls > 0
+        ? `本首花费：${usage.calls} 次调用，输入 ${usage.input}（缓存 ${usage.cached}）/ 输出 ${usage.output} token${money(usage.cost)}`
+        : '本首花费：0 次调用'));
       if (next?.usage?.calls > 0) {
-        view.append(el('div', `提前准备下一首：${next.usage.calls} 次调用，输入 ${next.usage.input} / 输出 ${next.usage.output} token${money(next.usage.cost)}`, 'muted'));
+        costBox.append(el('div', `提前准备下一首：${next.usage.calls} 次调用，输入 ${next.usage.input} / 输出 ${next.usage.output} token${money(next.usage.cost)}`));
       }
+      costBox.append(el('div', `累计：${totals?.calls ?? 0} 次调用，输入 ${totals?.input ?? 0} / 输出 ${totals?.output ?? 0} token${money(totals?.cost ?? 0)}`));
+      view.append(costBox);
     }
 
-    view.append(el('div', `累计：${totals?.calls ?? 0} 次调用，输入 ${totals?.input ?? 0} / 输出 ${totals?.output ?? 0} token${money(totals?.cost ?? 0)}`, 'muted'));
+    if (!current) {
+      view.append(el('div', `累计：${totals?.calls ?? 0} 次调用，输入 ${totals?.input ?? 0} / 输出 ${totals?.output ?? 0} token${money(totals?.cost ?? 0)}`, 'cost-box'));
+    }
     renderTaste(values, modes);
     renderEval(values, modes);
     }

@@ -1377,11 +1377,13 @@ test('Task 8: zero-drop panel rendering, 2000ms pointer guard, plain-language re
   await new Promise((r) => setTimeout(r, 2100));
   assert.match(root.textContent, /超时自动解锁后的歌/, 'must auto-release pointer hold after 2000ms');
 
-  // 3) Plain-language red line check on panel.mjs source AND rendered text
+  // 3) Plain-language red line check on rendered text (all 6 terms) AND panel.mjs source literals
   const panelSource = fs.readFileSync(new URL('../src/panel.mjs', import.meta.url), 'utf8');
   for (const forbidden of ['软锁', '硬锁', 'altMode', 'recentModes', '分位', '冷却权重']) {
-    assert.equal(panelSource.includes(forbidden), false, `panel.mjs source must not contain jargon: ${forbidden}`);
     assert.equal(root.textContent.includes(forbidden), false, `rendered panel must not contain jargon: ${forbidden}`);
+  }
+  for (const forbiddenSrc of ['软锁', '硬锁', 'recentModes', '分位', '冷却权重', '"altMode"', "'altMode'", '`altMode`']) {
+    assert.equal(panelSource.includes(forbiddenSrc), false, `panel.mjs source must not contain jargon copy: ${forbiddenSrc}`);
   }
   unmountPanel();
 
@@ -1849,7 +1851,7 @@ test('Blind Review Regression Suite: P0-1/P0-2, P1-1..P1-7, P2-1..P2-4 and mod.j
 
   // Now user blurs input -> focusout triggers deferred casting room refresh to 'AI认识'!
   shadowRoot.activeElement = null;
-  const castingDetailsNode = findNodes(shadowContainer, (n) => n.tagName === 'DETAILS')[0];
+  const castingDetailsNode = findNodes(shadowContainer, (n) => n.tagName === 'DETAILS' && n.className === 'casting')[0];
   const castingBodyNode = castingDetailsNode.children[1];
   castingBodyNode.dispatchEvent({ type: 'focusout' });
   await new Promise((r) => setTimeout(r, 20));
@@ -1931,7 +1933,7 @@ test('Round-2 Blind Review Regressions: button focus inside casting room & point
 
   const dispose = mountPanel(shadowContainer, { locale: 'zh-CN', onDispose: () => {} }, pDir);
   const panelNode = shadowContainer.children.find((c) => c.className === 'ad') ?? shadowContainer;
-  const castingDetailsNode = findNodes(shadowContainer, (n) => n.tagName === 'DETAILS')[0];
+  const castingDetailsNode = findNodes(shadowContainer, (n) => n.tagName === 'DETAILS' && n.className === 'casting')[0];
   const castingBodyNode = castingDetailsNode.children[1];
 
   // 1) Clicking 3-state button ('⭐ 常用') focuses that BUTTON in Chromium before click fires -> must still re-render highlight
@@ -1992,6 +1994,127 @@ test('Round-2 Blind Review Regressions: button focus inside casting room & point
   await new Promise((r) => setTimeout(r, 20));
   assert.match(shadowContainer.textContent, /按住鼠标期间到的后台状态/, 'deferred state update flushed after click macrotask');
   assert.match(shadowContainer.textContent, /🔓 取消锁定/, 'click mutation also rendered');
+
+  dispose();
+});
+
+test('Panel 2.0 Aesthetic Polish: backup stage hint, collapsed readable params (no raw JSON), compact rank list & dual-row casting', async () => {
+  const { root } = createMiniDom();
+  const stateA = {
+    current: {
+      key: 'netease:aes1',
+      song: { title: '夜航星', artist: '不才' },
+      phase: 'applied',
+      message: '',
+      locked: false,
+      audioBadge: 'calibrated',
+      decision: {
+        mode: 'nebbia',
+        altMode: 'mod:huajian:stage',
+        intensity: 'calm',
+        params: { showGuideLines: true, fogDensity: 0.72, cameraIntensity: 1.15 },
+        fx: { 'nebbia.drizzleRide': { on: true, strength: 1, parts: { rain: 1.2 } } },
+        reason: '雾气留白贴合星空独白',
+        confidence: 0.91,
+      },
+      applied: {
+        mode: 'nebbia',
+        written: { showGuideLines: true, fogDensity: 0.72, cameraIntensity: 1.15 },
+        fx: { 'nebbia.drizzleRide': { on: true, strength: 1, parts: { rain: 1.2 } } },
+        notes: [],
+      },
+      brief: {
+        summary: '静谧辽阔的宇宙抒情歌',
+        mood: ['宁静', '辽阔'],
+        tags: ['古风', '抒情'],
+        visual: { motion: 0.3, density: 0.35, warmth: 0.45, space: 0.9, story: 0.8 },
+        known: true,
+        confidence: 0.9,
+      },
+      ranked: [
+        { id: 'nebbia', score: 1.12, why: { fit: ['抒情'], avoid: [] } },
+        { id: 'mod:huajian:stage', score: 1.06, why: { fit: ['古风', '叙事'], avoid: ['说唱'] } },
+      ],
+      usage: { calls: 2, input: 820, output: 95, cached: 300, cost: 0 },
+    },
+    next: null,
+    totals: { calls: 2, input: 820, output: 95, cached: 300, cost: 0 },
+    describingMods: false,
+    beat: 'on',
+    intensity: 'calm',
+    intensitySupported: true,
+    casting: { strategy: 'balanced', prefs: { 'mod:noisy:stage': { status: 'ban', note: '太吵不用' } } },
+    modes: [
+      { id: 'nebbia', label: '雾笺', kind: 'builtin', source: 'builtin', baseSource: 'builtin', status: 'normal', note: '' },
+      { id: 'mod:huajian:stage', label: '花笺', kind: 'mod', source: 'curated', baseSource: 'curated', status: 'fav', note: '古风首选' },
+      { id: 'mod:noisy:stage', label: '霓虹爆闪', kind: 'mod', source: 'ai', baseSource: 'ai', status: 'ban', note: '太吵不用' },
+    ],
+  };
+
+  // Signature must react to altMode changes
+  const stateB = structuredClone(stateA);
+  stateB.current.decision.altMode = 'miro';
+  assert.notEqual(computeRenderSignature(stateA), computeRenderSignature(stateB), 'computeRenderSignature must track decision.altMode');
+
+  const findNodes = (node, pred, acc = []) => {
+    if (pred(node)) acc.push(node);
+    for (const c of node.children ?? []) findNodes(c, pred, acc);
+    return acc;
+  };
+  const visibleTextOutsideFold = (node) => {
+    if (!node) return '';
+    if (node.tagName === 'DETAILS' && !node.open) {
+      const sum = (node.children ?? []).find((c) => c.tagName === 'SUMMARY');
+      return sum ? sum.textContent : '';
+    }
+    if (!node.children || node.children.length === 0) return node.textContent ?? '';
+    return (node._text ?? '') + node.children.map(visibleTextOutsideFold).join('');
+  };
+
+  const dispose = mountPanel(root, { locale: 'zh-CN', onDispose: () => {} }, {
+    getState: () => stateA,
+    onRender: () => () => {},
+    getTaste: () => ({ items: [], summary: '' }),
+    decideNow: async () => 'ok',
+    restoreSnapshot: async () => 'ok',
+    testConnection: async () => ({}),
+    toggleLockCurrent: async () => 'ok',
+    feedback: async () => 'ok',
+    chooseMode: async () => 'ok',
+    setCastingStrategy: async () => 'ok',
+    setCastingPref: async () => 'ok',
+    redescribeMods: async () => 'ok',
+    importLegacyData: async () => 'ok',
+    clearTaste: async () => 'ok',
+  });
+
+  // 1) Main stage renders "防撞备选" in plain language and never exposes raw JSON in visible main view (or anywhere in DOM)
+  const visibleMainText = visibleTextOutsideFold(root);
+  assert.match(visibleMainText, /防撞备选：花笺（mod:huajian:stage）（撞车时自动换用）/, 'main stage shows plain-language backup stage hint');
+  assert.doesNotMatch(root.textContent, /\{"/, 'panel must never dump raw JSON.stringify object strings');
+  assert.doesNotMatch(visibleMainText, /showGuideLines|fogDensity/, 'parameter details must be tucked inside collapsed detail-fold out of main view');
+
+  // 2) Parameter & beat-effect details live inside a default-collapsed <details class="detail-fold"> as readable key: value
+  const detailFold = findNodes(root, (n) => n.tagName === 'DETAILS' && n.className.includes('detail-fold'))[0];
+  assert.ok(detailFold, 'detail-fold <details> exists');
+  assert.equal(Boolean(detailFold.open), false, 'detail-fold is collapsed by default');
+  assert.match(detailFold.textContent, /showGuideLines: true · fogDensity: 0\.72 · cameraIntensity: 1\.15/, 'readable key-value param formatting');
+
+  // 3) Compact Top-5 rank list uses friendly short names with full ID in title tooltip, and elastic percentage bar tracks
+  const rankItems = findNodes(root, (n) => n.className.split(/\s+/).includes('rank-item'));
+  assert.equal(rankItems.length, 2, 'renders compact rank-item rows instead of squeezed 4-col table');
+  const secondRankName = findNodes(rankItems[1], (n) => n.className.split(/\s+/).includes('rank-name'))[0];
+  assert.equal(secondRankName?.textContent, '花笺', 'rank list displays concise friendly label');
+  assert.match(String(secondRankName?.title ?? ''), /mod:huajian:stage/, 'tooltip preserves full modeId');
+  const barTracks = findNodes(root, (n) => n.className.split(/\s+/).includes('bar-track'));
+  assert.equal(barTracks.length, 5, 'five visual axes use elastic .bar-track');
+  assert.equal(barTracks[0]?.children?.[0]?.style?.width, '30%', 'bar fill uses percentage width');
+
+  // 4) Casting room dual-layer structure & banned strikethrough class
+  const bannedName = findNodes(root, (n) => n.className.includes('cast-name') && n.className.includes('is-ban'))[0];
+  assert.equal(bannedName?.textContent, '霓虹爆闪', 'banned mode title gets is-ban strikethrough class');
+  const notePreviews = findNodes(root, (n) => n.className.includes('cast-note-preview'));
+  assert.equal(notePreviews.length, 2, 'non-empty notes render on dedicated second line');
 
   dispose();
 });

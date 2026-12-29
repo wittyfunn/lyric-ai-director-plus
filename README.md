@@ -1,102 +1,113 @@
 # AI 歌词动画导演 Plus
 
-Folia 的模组：让 AI 先读懂一首歌的情绪、意象和起伏，再为它挑选最贴合的歌词动画模式和参数，换歌时自动切换。
+面向 Folia `0.8+`（Folium 2）的**听感双核 · 全模式防连撞歌词舞台导演**。
 
-基于 [duoduo1232/lyric-ai-director](https://github.com/duoduo1232/lyric-ai-director)（MIT）重写：原版直接让 AI 从模式列表里挑一个，Plus 把“理解歌曲”和“挑选模式”分开，并加上本地打分、记忆、提前准备、口味学习等，选得更准，也更省钱。
+先通读整首歌词的情绪与起落，再结合本地真实音频能量与鼓点特征，从 **20 个官方内置模式**与**全部已安装的第三方歌词模组**里为每首歌选出契合的舞台、样式参数、智能动感分部鼓点与全局动效强度；连续听歌时自动错开相邻模式，做到一歌一景、动静贴合、极简零打扰。
 
-![预览](lyric-ai-director-plus/preview.jpg)
+> 溯源声明：本模组早期部分参数白名单与请求兼容逻辑基于 [duoduo1232/lyric-ai-director](https://github.com/duoduo1232/lyric-ai-director)（MIT），现已在 `2.0` 中按模块化架构与 Folium 2 能力重构升级。
 
-## 它做什么
+![AI 歌词动画导演 Plus 2.0 预览](lyric-ai-director-plus/preview.jpg)
 
-1. **理解整首歌**（第 1 步，每首歌只做一次）：AI 读歌名、歌手和整首歌词，写出一份“简报”：一句话概括、情绪、风格标签、意象、能量起伏，以及运动感、密度、温度、纵深、叙事五个画面维度的打分。
-2. **本地打分**（不调用 AI）：把简报和每个内置模式的“画像”（画面特点、适合和不适合的歌）对照打分，选出最合适的 3 个候选。
-3. **AI 定稿**（第 2 步）：AI 对照候选的详细画像，选出一个模式，并给出 2～5 个让画面更贴合的参数。
-4. **在合适的时机切换**：只在第一句歌词之前、歌词空隙里或暂停时切换，不会在唱到一半时突然换画面。
+## 2.0 核心能力
 
-此外：
+1. **一歌一景，连播绝不撞车**
+   - 维护最近 4 首的播放冷却表，并在单次定稿中同步生成「1 个主选舞台 + 1 个同气质防撞备选」（零额外 AI 调用）。
+   - 命中熟歌记忆时，若恰好与上一首撞车，会零费用自动滑向同气质备选（面板大白话提示「防撞车，临时换了个同风格」）；只有主动点亮 **「📌 锁定这首歌」**，该曲才会始终固定当前模式。
+2. **动静 × 悲喜双轴硬护栏 + 双层本地真实听感**
+   - 在本地选角前执行能量与情绪双轴约束：高能强鼓点歌曲不会落入静态慢节奏模式，悲伤克制歌曲不会切进欢快派对舞台。
+   - **双层本地音频感知（绝不上传音频）**：优先只读宿主已缓存的 `folium.analysis` 节拍与鼓点数据（不触发额外分析）；同时通过零画面开销的 `stageLayers` 隐形探针在播放时本地采样能量与低频占比，生成约 40 字节的轻量音频指纹。若发现歌词与实测能量明显矛盾（例如“丧词快歌”），不打断当前播放，下次重放时自动以低成本校准。
+3. **全 20 官方内置 + 全部第三方模组「选角室」**
+   - 完整覆盖 Folia `0.8` 全部 **20 个官方内置模式**（包含新增的町景 `machi`、雾笺 `nebbia`、隐喻 `metaphor`、调谐 `tune`、米偌 `miro`），并内置 17 个高频社区模组的精选视觉画像（含花笺、巨幕、黑胶唱片、动感波光、52Hz、星轨漂流、言叶、活字印书等）。
+   - 检测到未收录的新第三方模组时，在后台静默批量认知并持久缓存（上限 100 个），绝不阻塞切歌；通过宿主动态 `tuning` 与 `beatEffects`（含 `parts` 分部强度）驱动参数，拦截无效 ID。
+   - 面板内置默认折叠的 **「选角室 · 模组偏好」**：支持整体倾向三选一（`平衡混排 / 多用内置 / 多用模组`），逐个模式标记 `⭐ 常用 / 普通 / 🚫 不用`，并可写一句大白话备注告诉 AI 它适合什么歌。
+4. **全局动效强度联动与按维度让步**
+   - 按歌曲能量与情绪自动协调 Folium 2.1 全局动效强度（`宁静 / 正常 / 狂热`），并在首次修改任意模式参数、鼓点或动效强度前按需记录懒快照，随时可一键「恢复原来的设置」。
+   - 用户手动仅调动效强度时，导演只停止覆盖本首动效强度，仍正常负责模式与参数；不触碰壁纸、背景、主题、均衡器或智能动感总开关。
+5. **稳健流畅的日常体验与旧记忆迁移**
+   - **行边界安全切歌 + 8 秒超时兜底**：句间空隙平滑切换，连绵说唱或无精确轴歌词也不会整首干等，且等待切歌不锁死面板与预取。
+   - **零吞点击事件驱动重绘 + 即时「换成」**：取消每秒暴力轮询，按住控件期间暂缓刷新；点「换成」立即生效，后台异步调参支持连续切选自动取消旧任务。
+   - **旧版记忆只补缺导入**：在选角室底部支持通过文件选择器导入 `lyric-ai-director-plus`、衍生版或初代 `lyric-ai-director` 的历史记忆，只补缺不覆盖，自动跳过已卸载的模式。
 
-- **记住每首歌**：听过的歌直接套用，不再调用 AI。
-- **提前准备下一首**：当前这首放着时，就在后台把队列里的下一首决定好，切歌时直接换上。
-- **智能动感**（Folia 0.7.23 起）：打开 Folia 的智能动感后，AI 会同时决定当前模式的鼓点效果（例如凝彩的“墨染奥行”）开不开、开多强。插件不会替你打开智能动感本身。
-- **学习你的口味**：你手动换模式、点 👍 / 👎，都会被记下来，之后遇到气质相似的歌会参考。
-- **随时可以接管**：在面板的本地打分前 5 名里点「换成」，或者直接在 Folia 里换模式，AI 会按这首歌给你选的模式调参数（只花 1 次调用），这首歌以后都用你的选择和这套参数。“恢复原来的设置”可以一键回到你原来的模式和参数。
-- **用量看得见**：面板里显示每首歌和累计的调用次数、token 和花费。
+## 工作流程
 
-## 安装
+每首新歌仍保持 **2 次 AI 调用**（听过的歌直接命中本地记忆，不再花钱）：
 
-- **模组市场**：在 Folia 的模组市场里搜索“AI 歌词动画导演 Plus”。
-- **手动安装**：下载 Release 里的 `lyric-ai-director-plus-<版本>.zip`，拖进 Folia 的“设置 → 模组”。
+1. **理解整首歌（第 1 步，每首仅一次）**：AI 阅读歌名、歌手、整首歌词结构，并结合已有本地音频事实，提炼简报、情绪、标签、意象、画面五轴，以及动静（`pace`）与悲喜（`valence`）双轴判定。
+2. **硬护栏筛选与本地打分（零调用）**：过滤能量/情绪违和模式，叠加近期 4 首冷却、选角室偏好与个人口味记录，挑出 Top 4 候选。
+3. **一次定稿（第 2 步）**：AI 同步输出主选舞台、同气质防撞备选、贴合参数、鼓点效果（含分部强度）与全局动效强度。
+4. **提前准备与听后校准**：当前曲目播放期间后台预备下一首队列曲目；本地听感指纹就绪且与纯歌词预判冲突时，标记下次自动校准。
 
-需要带 Folium 1.8 的 Folia（0.7.26 起）。
+## 安装与版本要求
 
-## 设置
+- **环境要求**：`Folia >= 0.8.0`（`Folium 2`），仅在主播放窗口（`contexts: ["main"]`）激活，不侵入导出窗口。
+- **模组市场**：在 Folia 模组市场搜索「AI 歌词动画导演 Plus」安装或直接原地升级（保持 `id: "lyric-ai-director-plus"` 不变，`1.1.0` 老用户记忆与密钥零丢失）。
+- **手动安装**：从 Release 下载 `lyric-ai-director-plus-<版本>.zip`，拖入 Folia「设置 → 模组」。
 
-打开“设置 → 模组 → AI 歌词动画导演 Plus”：
+## 配置说明
 
-1. **服务商**：选你在用的。支持任何兼容 OpenAI 接口的服务，已内置 OpenAI、DeepSeek、阿里云百炼（通义千问）、智谱 GLM、Kimi、火山方舟（豆包）、硅基流动、OpenRouter、Google Gemini，以及本机的 Ollama、LM Studio。列表里没有的选“自定义”，填接口地址。
-2. **API 密钥**：本机的 Ollama、LM Studio 不用填。密钥由 Folia 加密保存，不会出现在设置导出里。
-3. **模型**：在播放页的“AI 导演”面板里点“测试连接”，可以看到这个服务商有哪些模型，挑一个填进来。推荐用不带“思考”的快速模型；插件会自动关掉支持关闭的模型的思考。
+打开 **设置 → 模组 → AI 歌词动画导演 Plus**：
 
-其他设置：
+1. **服务商**：内置 **12 个预设**——OpenAI、DeepSeek 深度求索、阿里云百炼（通义千问）、智谱 BigModel（GLM）、月之暗面 Kimi、火山方舟（豆包）、硅基流动 SiliconFlow、OpenRouter、Google Gemini（OpenAI 兼容端点）、本机 Ollama、本机 LM Studio，以及任意兼容 OpenAI 接口的「自定义」地址。
+2. **API 密钥**：由 Folia 加密保存，导出设置时不会泄露；本机 Ollama / LM Studio 可留空。
+3. **模型与关闭“思考”**：打开播放页右侧「AI 导演」面板点 **测试连接** 查看可用模型列表。推荐选用响应快、无多余推理链的模型；插件默认自动为支持的接口关闭思考以省时省费。
 
-| 设置 | 默认 | 说明 |
-|---|---|---|
-| 换歌时自动决策 | 开 | 关掉后只在你点“为这首歌决策”时工作 |
-| 同时调整参数 | 开 | 关掉后只切换模式 |
-| 同时调整智能动感 | 开 | 需要先在 Folia 的“歌词样式 → 全局”里打开智能动感 |
-| 学习我的口味 | 开 | 记录最近 30 条反馈，可在面板里清除 |
-| 记住每首歌的选择 | 开 | |
-| 提前为下一首做准备 | 开 | 只支持在线歌曲 |
-| 省钱模式 | 关 | 本地打分明显领先时跳过第 2 步；评测显示这会降低准确率 |
-| 偏好提示 | 空 | 例如“整体安静一点”“少用群唱” |
-| 花费显示 | 人民币、单价 0 | 填上服务商的单价，面板里就显示花费 |
+| 设置分组 | 设置项 | 默认值 | 说明 |
+|---|---|---|---|
+| 接口 | 服务商 / 接口地址 / 模型 / API 密钥 | 自定义 | 兼容任意 OpenAI Chat Completions 接口与本机模型 |
+| 接口 | 关闭“思考” / 温度 | 自动 / `0.3` | 避免推理模型耗时翻倍；温度越低选角越稳 |
+| 行为 | 换歌时自动决策 | 开 | 关掉后仅在手动点「为这首歌决策」时运行 |
+| 行为 | 同时调整参数 | 开 | 关掉后只切模式；首次改动前自动按需快照 |
+| 行为 | 同时调整智能动感（鼓点效果） | 开 | 需自行在 Folia「歌词样式 → 全局」打开智能动感，支持分部强度 |
+| 行为 | 同时调整全局动效强度 | 开 | 自动切换 `宁静 / 正常 / 狂热`，手动调整后本首自动让步 |
+| 行为 | 学习我的口味 | 开 | 记录最近 30 条手动切换与 👍 / 👎 反馈，面板可一键清除 |
+| 行为 | 记住每首歌的选择 / 提前为下一首做准备 | 开 / 开 | 单曲记忆上限 450 首，队列预备支持在线曲目 |
+| 行为 | 省钱模式 / 偏好提示 | 关 / 空 | 本地第一名明显领先时跳过第 2 步；偏好提示支持自然语言约束 |
+| 听感与模组 | 开启真实听感感知与听后校准 | 开 | 本地零画面开销感知节奏与能量，绝不上传音频 |
+| 听感与模组 | 自动认识新安装的第三方模组 | 开 | 后台静默生成新模组视觉画像并持久缓存，不阻塞切歌 |
+| 花费显示 | 货币 / 输入输出单价 | 人民币 ¥ / `0` | 填入服务商每百万 token 单价后实时估算花费 |
 
-## 面板与命令
+## 面板与命令面板
 
-播放页右侧的“AI 导演”面板显示：这首歌的状态、选择和理由、简报、本地打分前 5 名、下一首的准备情况、用量，以及你的口味记录。
+在播放页右侧切换到 **「AI 导演」** 页签，可一眼查看当前状态（`记忆命中` / `防撞车，临时换了个同风格` / `📌 已锁定`）、听感徽章（`已听过校准` / `听歌感知中` / `按歌词预判`）、动效强度、当前舞台与理由、歌曲简报、本地打分前 5 名、下一首预备进度、token 与花费统计，以及折叠收纳的 **「选角室 · 模组偏好」**。
 
-按钮和命令面板（Ctrl+K，搜“AI 导演”）里的命令：为这首歌决策、重新挑选模式、重新理解整首歌、👍 合适、👎 不合适换一个、恢复原来的设置、测试连接。
+按 `Ctrl+K` 搜索「AI 导演」可使用全部快捷命令：为这首歌决策、锁定 / 取消锁定这首歌的模式 📌、这个模式合适 👍、不合适换一个 👎、重新挑选模式、重新理解整首歌、恢复原来的设置、测试连接、打开面板。
 
-## 花费
+## 隐私与存储边界
 
-以 DeepSeek 为例，一首新歌约 2,400 输入 + 330 输出 token，不到 1 分钱；听过的歌不再花钱。实际价格以你的服务商为准。
+- **仅发送到你配置的接口**：歌名、歌手、专辑、歌词及歌词结构特征、当前主题名称与简介，以及本地提炼的极简音频数值特征摘要（如能量均值/峰值与低频占比）。
+- **绝不发送**：原始音频文件或音频流、账号凭据、完整听歌历史，也不向任何第三方服务器回传数据或下载执行远程代码。
+- **本机存储**：保存在 Folia 分配给本模组的 `mod-data.json`（硬上限 `1 MB`），单曲记忆上限 **450 首**、第三方模组 AI 画像上限 **100 个**；触及容量边界时自动分轮淘汰最旧歌曲记忆，完整保留你的口味与选角偏好。
 
-## 隐私
+## 权限清单（Folium 2 公开接口 · 零 `internals`）
 
-- **发给 AI 的内容**：歌名、歌手、专辑、整首歌词、歌词的结构数据（行数、副歌位置等），以及当前播放器主题的名字和描述。只发给你在设置里填的那个接口地址。
-- **不会发送**：音频、你的账号信息、播放记录，也不会发给任何其他地方。插件不下载或执行远程代码。
-- **存在本机的**：每首歌的简报和选择、口味记录、用量统计，都在 Folia 给这个模组的数据目录里（`mod-data.json`，上限 1 MB，最多记 600 首歌）。
+本模组仅申请以下 **7 项** Folium 2 正式公开权限，**不使用任何 `internals` 内部接口**，也不申请壁纸、背景、主题写入或均衡器控制权限：
 
-## 权限
-
-| 权限 | 用途 |
+| 权限 | 用途说明 |
 |---|---|
-| `net.fetch` | 调用你配置的 AI 接口（以及“测试连接”时读取模型列表）。不访问其他地址 |
-| `filesystem.data` | 在模组自己的数据目录里保存记忆、口味记录和用量 |
-| `visualizer.mode` | 切换歌词动画模式（Folium 1.8 的 `folium.visualizer.setMode`） |
-| `visualizer.tuning` | 调整内置模式的样式参数（`setTuning`，画质类设置 Folia 不开放） |
-| `visualizer.beatEffects` | 开关当前模式的智能动感效果、调强度（`setBeatEffects`；智能动感的总开关插件改不了） |
+| `filesystem.data` | 在模组私有数据目录持久化保存单曲记忆（上限 450 首）、口味记录、选角室偏好、模组画像与按需快照 |
+| `net.fetch` | 仅请求用户在设置中配置的 AI 接口（决策与测试连接拉取模型列表），不访问任何其他地址 |
+| `visualizer.mode` | 读取可用内置与第三方歌词模式列表，并在安全时机切换舞台 |
+| `visualizer.tuning` | 按宿主公开的动态 `tuning` schema 读取与调节当前模式样式参数，并支持一键恢复原值 |
+| `visualizer.beatEffects` | 按宿主动态 `beatEffects` schema 调节当前模式的鼓点效果及 `parts` 分部强度（不改智能动感总开关） |
+| `visualizer.animationIntensity` | 按歌曲动静与情绪联动调节全局动效强度（`calm / normal / chaotic`），用户手动改动时立即让步 |
+| `stageLayers` | 注册一个不创建任何可见 DOM / Canvas 的隐形只读音频探针，在本地节流采样能量与频段以实现听后校准（设置中可随时一键关闭） |
 
-全部通过 Folium 1.8 的公开接口 `folium.visualizer` 完成，不使用 Folia 的内部接口。插件只在你没有手动接管时写入，每首歌最多切一次模式、写一次参数；你在播放页手动换模式后，它会让步并记住你的选择。
+## 开发与测试
 
-## 开发
-
-源码在 `src/`，用 `node dev/build.mjs` 打包成单文件 `lyric-ai-director-plus/client.mjs`（Folia 只给入口文件加版本号，单文件可以避免更新后读到旧的子模块）。
+源码位于 `src/`，零运行时外部 npm 依赖，使用单文件未压缩产物 `lyric-ai-director-plus/client.mjs` 发布以方便社区审阅：
 
 ```sh
-node dev/build.mjs      # 打包发布版
-node dev/build.mjs --dev  # 打包带评测工具的开发版
-node dev/unit.mjs       # 单元测试
+node dev/build.mjs        # 打包发布版（裁剪评测集与开发工具）
+node dev/build.mjs --dev  # 打包带 42 首评测集的开发版
+node dev/unit.mjs         # 运行全部单元测试
 ```
 
-`dev/harness-plus.html` 是模拟宿主的集成测试：在项目根目录运行 `python -m http.server 8766`，打开 `http://localhost:8766/dev/harness-plus.html`。
-
-评测集（`src/eval-set.mjs`，42 首歌，只存歌名和歌手，歌词评测时在线获取）只在开发版里：用 `node dev/build.mjs --dev` 打包，装进 Folia 后在设置里打开“显示评测工具”，就能在面板和命令面板里运行。发布版不带评测集和评测代码。
+模拟宿主集成测试位于 `dev/harness-plus.html`（在仓库根目录执行 `python -m http.server 8766` 后访问 `http://localhost:8766/dev/harness-plus.html`）。
 
 ## 许可
 
-MIT。参数白名单和部分请求处理改编自 duoduo1232/lyric-ai-director（MIT），见 `lyric-ai-director-plus/LICENSE`。
+MIT License，详见 `lyric-ai-director-plus/LICENSE`。
 
 ---
 
-**English**: A Folia mod that lets an AI read a whole song (lyrics, mood, imagery, energy) and pick the lyric animation mode and parameters that fit it best, switching only between lines. Works with any OpenAI-compatible API (OpenAI, DeepSeek, Qwen, GLM, Kimi, Doubao, SiliconFlow, OpenRouter, Gemini, or local Ollama / LM Studio). It remembers every song, prepares the next one in the queue ahead of time, sets Folia's smart-beat effects, and learns from your manual changes and 👍 / 👎. Only the song's title, artist, album, lyrics and the player theme's name are sent, and only to the endpoint you configure.
+**English Summary**: **AI Lyric Director Plus 2.0** is a dual-core audio-aware lyric stage director for **Folia >=0.8.0 (Folium 2)**. It analyzes full lyrics and combines them with two-layer local audio perception (zero-permission read of cached `folium.analysis` beats/drums plus an optional zero-visual-overhead `stageLayers` local energy probe for post-listen recalibration — audio is never uploaded) to select stages across **all 20 official built-in modes and every installed third-party lyric visualizer mod**. Hard energy/valence guardrails, a 4-song recency cooldown, and a zero-extra-call primary + backup (`altMode`) router eliminate repetitive back-to-back stages and mismatched moods, while synchronizing dynamic mode tuning, per-part `beatEffects`, and global `animationIntensity` with lazy snapshot restore. Includes a collapsed-by-default Casting Room (`favorite / normal / ban` + custom notes), single-song lock, 450-song local LRU memory, and merge-only legacy data import. Works with any OpenAI-compatible API or local Ollama / LM Studio, using only 7 public Folium 2 permissions and zero `internals`.
