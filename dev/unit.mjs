@@ -1,7 +1,8 @@
 // Unit checks for the pure modules of lyric-ai-director-plus.
 // Run: node dev/unit.mjs   (from the project folder)
 import assert from 'node:assert/strict';
-import { MODE_PARAMS, sanitizeParams, paramSpecLine, tuningKeyOf, sanitizeEffects, effectSpecLines, BEAT_EFFECTS } from '../src/params.mjs';
+import { isHostSupported, createHostAdapter } from '../src/host-adapter.mjs';
+import { MODE_PARAMS, buildDynamicSchema, sanitizeParams, paramSpecLine, sanitizeEffects, effectSpecLines, BEAT_EFFECTS } from '../src/params.mjs';
 import { PROFILES, TAGS } from '../src/profiles.mjs';
 import { buildSongContext, cleanLines, markChorus, songKeyOf } from '../src/song-context.mjs';
 import { rankModes } from '../src/ranker.mjs';
@@ -27,22 +28,147 @@ test('every profile knob is a whitelisted param, every tag is in the vocabulary'
   assert.equal(Object.keys(PROFILES).length, 15);
 });
 
+test('Task 1: Folium 2.0/2.1 version support and dynamic schema/lazy snapshot', async () => {
+  // 1) Folium 2.0/2.1 版本兼容（Review Focus #1）
+  assert.equal(isHostSupported({ host: { folium: { major: 2, minor: 0 } }, visualizer: {} }), true);
+  assert.equal(isHostSupported({ host: { folium: { major: 2, minor: 1 } }, visualizer: {} }), true);
+  assert.equal(isHostSupported({ host: { folium: { major: 1, minor: 8 } }, visualizer: {} }), true);
+  assert.equal(isHostSupported({ host: { folium: { major: 1, minor: 7 } }, visualizer: {} }), false);
+  assert.equal(isHostSupported({ host: { folium: { major: 2, minor: 0 } }, visualizer: null }), false);
+
+  // 2) 动态 tuning schema 透传新内置模式 & 第三方空参跳过
+  const dynamicSchema = {
+    snowNight: { type: 'boolean', defaultValue: false },
+    themeColorMix: { type: 'number', min: 0, max: 1, step: 0.01, defaultValue: 0.5 },
+    behind: { type: 'choice', options: ['street', 'station'], defaultValue: 'street' },
+  };
+  assert.deepEqual(
+    sanitizeParams('miro', { snowNight: true, themeColorMix: 1.8, behind: 'station', ghost: 99 }, dynamicSchema),
+    { snowNight: true, themeColorMix: 1, behind: 'station' },
+  );
+  assert.deepEqual(sanitizeParams('mod:huajian:stage', { any: 1 }, {}), {});
+  assert.match(paramSpecLine('miro', dynamicSchema), /snowNight\(true\|false\)/);
+  assert.match(paramSpecLine('miro', dynamicSchema), /behind\(street\|station\)/);
+
+  // 3) 动态 beatEffects 支持 parts 分部强度并过滤无效 part key（Review Focus #3）
+  const hostFx = [{
+    id: 'machi.glow', mode: 'machi', label: '街灯脉动', source: 'drums',
+    parts: [{ key: 'lamp', label: '路灯' }, { key: 'sign', label: '招牌' }],
+  }];
+  assert.deepEqual(
+    sanitizeEffects('machi', { 'machi.glow': { on: true, strength: 1.5, parts: { lamp: 2.5, bad: 1 } } }, hostFx),
+    { 'machi.glow': { on: true, parts: { lamp: 2 } } },
+  );
+  assert.match(effectSpecLines('machi', hostFx), /machi\.glow.*lamp.*sign/);
+  assert.deepEqual(buildDynamicSchema({ tuning: dynamicSchema, beatEffects: hostFx }), { tuning: dynamicSchema, beatEffects: hostFx });
+
+  // 4) 懒快照、parts 精确还原与 animationIntensity 写入 diff 跳过无变化调用
+  const counts = { mode: 0, tuning: {}, fx: 0, intensity: 0, getTuning: {} };
+  const state = {
+    mode: 'classic',
+    intensity: 'normal',
+    tunings: {
+      classic: { enableWordRotation: true },
+      miro: { snowNight: false, themeColorMix: 0.4, behind: 'street' },
+      sonnet: { cameraIntensity: 1 },
+    },
+    fx: {
+      'machi.glow': { id: 'machi.glow', mode: 'machi', on: true, strength: 1, parts: { lamp: 0.8, sign: 1.2 } },
+      'sonnet.lensTear': { id: 'sonnet.lensTear', mode: 'sonnet', on: true, strength: 1, parts: {} },
+    },
+  };
+  const modes = [
+    { id: 'classic', label: '流光', kind: 'builtin', tuning: { enableWordRotation: { type: 'boolean', defaultValue: true } }, beatEffects: [] },
+    { id: 'miro', label: '米偌', kind: 'builtin', tuning: dynamicSchema, beatEffects: [] },
+    { id: 'machi', label: '町景', kind: 'builtin', tuning: {}, beatEffects: hostFx },
+    { id: 'sonnet', label: '商籁', kind: 'builtin', tuning: { cameraIntensity: { type: 'number', min: 0, max: 2, step: null, defaultValue: 1 } }, beatEffects: [{ id: 'sonnet.lensTear', mode: 'sonnet', label: '推镜裂光', source: 'beats', parts: [] }] },
+  ];
+  const lastFxPatches = [];
+  const mockFolium = {
+    modId: 'lyric-ai-director-plus',
+    host: { folium: { major: 2, minor: 0 } },
+    events: { on: () => () => {} },
+    ui: { pickFile: async () => null },
+    analysis: { getBeats: async () => null },
+    visualizer: {
+      listModes: () => modes,
+      getMode: () => state.mode,
+      setMode: (m) => { counts.mode += 1; state.mode = m; return { ok: true, mode: m }; },
+      getTuning: (m) => { counts.getTuning[m] = (counts.getTuning[m] ?? 0) + 1; return { ...state.tunings[m] }; },
+      setTuning: (m, patch) => {
+        counts.tuning[m] = (counts.tuning[m] ?? 0) + 1;
+        state.tunings[m] = { ...state.tunings[m], ...patch };
+        return { ok: true, tuning: { ...state.tunings[m] }, ignored: [] };
+      },
+      getBeatEffects: () => ({ smartBeat: 'on', effects: Object.values(state.fx) }),
+      setBeatEffects: (patch) => {
+        counts.fx += 1;
+        lastFxPatches.push(patch);
+        for (const [id, p] of Object.entries(patch)) {
+          if (p.on !== undefined) state.fx[id].on = p.on;
+          if (p.strength !== undefined) state.fx[id].strength = p.strength;
+          if (p.parts) state.fx[id].parts = { ...state.fx[id].parts, ...p.parts };
+        }
+        return { ok: true, state: { smartBeat: 'on', effects: Object.values(state.fx) }, ignored: [] };
+      },
+      getAnimationIntensity: () => state.intensity,
+      setAnimationIntensity: (val) => { counts.intensity += 1; state.intensity = val; return { ok: true, intensity: val }; },
+    },
+  };
+  const mem = new Map();
+  const miniStore = {
+    get: async (k) => mem.get(k),
+    set: async (k, v) => { mem.set(k, structuredClone(v)); },
+  };
+  const host = createHostAdapter(mockFolium);
+  assert.equal(host.available(), true);
+  assert.deepEqual(host.capabilities(), { animationIntensity: true, pickFile: true, analysis: true });
+
+  // Diff check: setting current intensity 'normal' skips write
+  assert.equal(host.setAnimationIntensity('normal'), false);
+  assert.equal(counts.intensity, 0);
+
+  // Lazy snapshot before modifying miro, machi.glow, mode and intensity
+  await host.ensureLazySnapshot(miniStore, { mode: true, tuningMode: 'miro', fxIds: ['machi.glow'], intensity: true });
+  assert.equal(counts.getTuning.sonnet ?? 0, 0, 'lazy snapshot must not touch untouched modes');
+
+  host.setMode('miro');
+  host.setParams('miro', { snowNight: true, themeColorMix: 0.9 });
+  // Diff check: writing identical params again skips host setTuning
+  host.setParams('miro', { snowNight: true, themeColorMix: 0.9 });
+  assert.equal(counts.tuning.miro, 1);
+
+  host.setBeatEffects('machi', { 'machi.glow': { on: true, parts: { lamp: 1.8 } } });
+  assert.equal('strength' in lastFxPatches[0]['machi.glow'], false, 'parts effect write must omit strength');
+  host.setAnimationIntensity('calm');
+  assert.equal(counts.intensity, 1);
+
+  // Restore lazy snapshot: only miro, machi.glow, intensity and mode are restored
+  counts.getTuning = {};
+  await host.restore(await miniStore.get('snapshot'));
+  assert.equal(state.mode, 'classic');
+  assert.equal(state.intensity, 'normal');
+  assert.deepEqual(state.tunings.miro, { snowNight: false, themeColorMix: 0.4, behind: 'street' });
+  assert.deepEqual(state.fx['machi.glow'].parts, { lamp: 0.8, sign: 1.2 });
+  assert.equal('strength' in lastFxPatches[lastFxPatches.length - 1]['machi.glow'], false, 'restore of parts effect must omit strength');
+  assert.equal(counts.getTuning.sonnet ?? 0, 0, 'restore must not traverse untouched modes');
+});
+
 test('sanitizeParams drops unknown keys and clamps', () => {
   assert.deepEqual(sanitizeParams('sonnet', { cameraIntensity: 5, bogus: 1, showOnlyText: 'false' }), { cameraIntensity: 2, showOnlyText: false });
   assert.deepEqual(sanitizeParams('hanabi', { anything: 1 }), {});
-  assert.equal(tuningKeyOf('sonnet'), 'sonnetTuning');
   assert.match(paramSpecLine('sonnet', ['mgDensity']), /mgDensity\(0~2\)\[需 showBackgroundMg=true 且 showOnlyText=false\]/);
 });
 
 test('beat effects: sanitized to the allowed ids, strength clamped; depth values marked as needing 墨染奥行', () => {
-  const allowed = ['tempera.inkFlash'];
-  assert.deepEqual(sanitizeEffects({ 'tempera.inkFlash': { on: true, strength: 3.33 }, 'sonnet.lensTear': { on: true } }, allowed),
+  const allowed = [{ id: 'tempera.inkFlash', mode: 'tempera', label: '墨染奥行', source: 'drums', parts: [] }];
+  assert.deepEqual(sanitizeEffects('tempera', { 'tempera.inkFlash': { on: true, strength: 3.33 }, 'sonnet.lensTear': { on: true } }, allowed),
     { 'tempera.inkFlash': { on: true, strength: 2 } });
-  assert.deepEqual(sanitizeEffects({ 'tempera.inkFlash': { on: 'false' } }, allowed), { 'tempera.inkFlash': { on: false } });
-  assert.deepEqual(sanitizeEffects({ 'tempera.inkFlash': { strength: 1 } }, allowed), {});
-  assert.deepEqual(sanitizeEffects(null, allowed), {});
+  assert.deepEqual(sanitizeEffects('tempera', { 'tempera.inkFlash': { on: 'false' } }, allowed), { 'tempera.inkFlash': { on: false } });
+  assert.deepEqual(sanitizeEffects('tempera', { 'tempera.inkFlash': { strength: 1 } }, allowed), {});
+  assert.deepEqual(sanitizeEffects('tempera', null, allowed), {});
   assert.match(paramSpecLine('tempera', ['depthOfField']), /depthOfField\(0~2\)\[需效果 tempera\.inkFlash 开\]景深/);
-  assert.equal(effectSpecLines(['tempera.inkFlash', 'bogus.fx']).length, 1);
+  assert.match(effectSpecLines('tempera', allowed), /tempera\.inkFlash/);
   for (const id of Object.keys(BEAT_EFFECTS)) assert.match(id, /^[a-z]+\.[A-Za-z]+$/);
 });
 

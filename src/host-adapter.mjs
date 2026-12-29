@@ -1,20 +1,26 @@
-// The only file that touches the host's lyric display: the live mode list, and
-// reading and writing the lyric animation mode, its tuning and its 智能动感 beat
-// effects, all through Folium 1.8's public `folium.visualizer` (no internals).
-// Writes need `visualizer.mode` / `.tuning` / `.beatEffects`; the host limits
-// each kind to one counted write a second and 20 a minute, so the director
-// writes once per song and `restore` waits between modes.
+// Host adapter for Folium 2.x (backward-compatible with Folium >= 1.8).
+// Uses public `folium.visualizer` exclusively (zero `folium.internals`), passes
+// dynamic `tuning` and `beatEffects` (with `parts`) schemas through, supports
+// Folium 2.1 `animationIntensity`, diffs every write to preserve rate-limit
+// budget, and records on-demand lazy snapshots before mutating any key.
 
-import { MODE_PARAMS, BEAT_EFFECTS, EFFECT_DEFAULT, gatesFor, gateSatisfied, isInertValue, sanitizeParams, sanitizeEffects } from './params.mjs';
+import { EFFECT_DEFAULT, gatesFor, gateSatisfied, isInertValue, sanitizeParams, sanitizeEffects } from './params.mjs';
 
 const WRITE_GAP_MS = 1100;
+const VALID_INTENSITIES = ['calm', 'normal', 'chaotic'];
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-const refusal = (result) => (result.reason === 'rate-limited' ? '写得太频繁，被 Folia 限流' : `Folia 没有接受（${result.reason}）`);
+const refusal = (result) => (result?.reason === 'rate-limited' ? '写得太频繁，被 Folia 限流' : `Folia 没有接受（${result?.reason ?? 'unknown'}）`);
+
+/** True when the host implements Folium >= 2.0 or 1.8+ and exposes `folium.visualizer`. */
+export const isHostSupported = (folium) => {
+  const major = Number(folium?.host?.folium?.major ?? 0);
+  const minor = Number(folium?.host?.folium?.minor ?? 0);
+  return (major >= 2 || (major === 1 && minor >= 8)) && Boolean(folium?.visualizer);
+};
 
 export const createHostAdapter = (folium) => {
-  /* Older hosts have no `folium.visualizer`; the export window throws on every call. */
-  const vis = () => ((folium.host?.folium?.minor ?? 0) >= 8 ? folium.visualizer ?? null : null);
+  const vis = () => (isHostSupported(folium) ? folium.visualizer : null);
   const read = (fn, fallback) => {
     try {
       const v = vis();
@@ -25,52 +31,63 @@ export const createHostAdapter = (folium) => {
   };
 
   const available = () => Boolean(vis());
+  const capabilities = () => {
+    const v = vis();
+    return {
+      animationIntensity: typeof v?.getAnimationIntensity === 'function' && typeof v?.setAnimationIntensity === 'function',
+      pickFile: typeof folium?.ui?.pickFile === 'function',
+      analysis: typeof folium?.analysis?.getBeats === 'function',
+    };
+  };
+
   const modeInfos = () => read((v) => v.listModes(), []);
   const infoOf = (mode) => modeInfos().find((info) => info.id === mode) ?? null;
 
-  /** Builtin modes plus any a mod contributed, in the order of the mode picker. */
-  const listModes = () => modeInfos().map((info) => ({ id: info.id, label: info.label || info.id }));
-  const currentMode = () => read((v) => v.getMode(), null);
-  const readTuning = (mode) => read((v) => v.getTuning(mode), null);
+  /** Live builtin + mod modes in picker order, with dynamic tuning and beatEffects schemas. */
+  const listModes = () => modeInfos().map((info) => ({
+    id: info.id,
+    label: info.label || info.id,
+    kind: info.kind ?? (String(info.id).startsWith('mod:') ? 'mod' : 'builtin'),
+    tuning: info.tuning ?? {},
+    beatEffects: info.beatEffects ?? [],
+  }));
+
+  const getMode = () => read((v) => v.getMode(), null);
+  const getParams = (mode) => read((v) => v.getTuning(mode), null);
 
   const setMode = (mode) => {
     const v = vis();
-    if (!v) throw new Error('需要 Folia 的 Folium 1.8（folium.visualizer）');
+    if (!v) throw new Error('需要 Folia 0.8.0+（Folium 2 / 1.8+）的 folium.visualizer');
     if (v.getMode() === mode) return false;
     const result = v.setMode(mode);
     if (!result.ok) throw new Error(`切换模式失败：${refusal(result)}`);
     return true;
   };
 
-  /* Only keys the host lets mods write, in the type it expects: a wrong type or
-   * an unlisted choice makes it refuse the whole write. */
-  const fitToHost = (mode, patch) => {
-    const keys = infoOf(mode)?.tuning ?? {};
-    return Object.fromEntries(Object.entries(patch).filter(([key, value]) => {
-      const info = keys[key];
+  const fitToHost = (schema, patch) => Object.fromEntries(
+    Object.entries(patch ?? {}).filter(([key, value]) => {
+      const info = schema?.[key];
       if (info?.type === 'number') return typeof value === 'number' && Number.isFinite(value);
       if (info?.type === 'boolean') return typeof value === 'boolean';
-      if (info?.type === 'choice') return info.options.includes(value);
+      if (info?.type === 'choice') return Array.isArray(info.options) && info.options.includes(value);
       return false;
-    }));
-  };
+    }),
+  );
 
-  /**
-   * Writes a sanitized patch for `mode`, opening the switch a value depends on
-   * (M0: a value behind a closed switch changes nothing on screen). A switch the
-   * patch itself sets to the blocking value wins, and the gated value is left
-   * out. Returns what the host kept (clamped, on its steps) and notes.
-   */
   const setParams = (mode, rawParams) => {
     const v = vis();
-    const spec = MODE_PARAMS[mode];
-    if (!v || !spec) return { written: {}, notes: [] };
-    const patch = sanitizeParams(mode, rawParams);
-    const current = readTuning(mode);
+    const info = infoOf(mode);
+    const schema = info?.tuning ?? {};
+    if (!v || Object.keys(schema).length === 0) return { written: {}, notes: [] };
+
+    const patch = sanitizeParams(mode, rawParams, schema);
+    const current = getParams(mode);
     const notes = [];
+
     for (const [key, value] of Object.entries({ ...patch })) {
-      if (isInertValue(spec.params[key], value)) continue;
+      if (isInertValue(schema[key], value)) continue;
       for (const gate of gatesFor(mode, key)) {
+        if (!(gate.key in schema)) continue;
         const merged = { ...(current ?? {}), ...patch };
         if (gateSatisfied(merged, gate)) continue;
         if (Object.prototype.hasOwnProperty.call(patch, gate.key)) {
@@ -82,114 +99,278 @@ export const createHostAdapter = (folium) => {
         notes.push(`${key} 需要 ${gate.key}，已一并打开`);
       }
     }
-    const fitted = fitToHost(mode, patch);
-    for (const key of Object.keys(patch)) if (!(key in fitted)) notes.push(`${key} 不在 Folia 开放给模组的参数里，跳过`);
-    if (Object.keys(fitted).length === 0) return { written: {}, notes };
-    const result = v.setTuning(mode, fitted);
+
+    const fitted = fitToHost(schema, patch);
+    for (const key of Object.keys(patch)) {
+      if (!(key in fitted)) notes.push(`${key} 不在 Folia 开放给模组的参数里，跳过`);
+    }
+    const diffed = Object.fromEntries(
+      Object.entries(fitted).filter(([key, value]) => !current || current[key] !== value),
+    );
+    if (Object.keys(diffed).length === 0) return { written: {}, notes };
+
+    const result = v.setTuning(mode, diffed);
     if (!result.ok) return { written: {}, notes: [...notes, `参数没写进去：${refusal(result)}`] };
     const written = {};
-    for (const key of Object.keys(fitted)) if (key in result.tuning) written[key] = result.tuning[key];
+    for (const key of Object.keys(diffed)) {
+      if (key in (result.tuning ?? {})) written[key] = result.tuning[key];
+    }
     return { written, notes };
   };
 
-  // ------------------------------------------------------------ 智能动感
+  // ------------------------------------------------------------ beat effects
 
-  const beatState = () => read((v) => v.getBeatEffects(), null);
+  const getBeatEffects = () => read((v) => v.getBeatEffects(), null);
+  const beatMode = () => getBeatEffects()?.smartBeat ?? null;
 
-  /** 'off' | 'cached' | 'on', or null when this Folia has no public 智能动感. */
-  const beatMode = () => beatState()?.smartBeat ?? null;
+  /** Dynamic beatEffect descriptors declared by `mode` on the host. */
+  const listBeatEffects = (mode) => infoOf(mode)?.beatEffects ?? [];
 
-  /** Ids of the beat effects `mode` offers and we can describe. */
-  const listBeatEffects = (mode) => (infoOf(mode)?.beatEffects ?? []).map((effect) => effect.id).filter((id) => BEAT_EFFECTS[id]);
+  const effectInfoOf = (id) => {
+    for (const info of modeInfos()) {
+      const hit = (info.beatEffects ?? []).find((effect) => effect.id === id);
+      if (hit) return hit;
+    }
+    return null;
+  };
 
   const effectState = (id) => {
-    const effect = beatState()?.effects.find((item) => item.id === id);
+    const effect = getBeatEffects()?.effects?.find((item) => item.id === id);
+    const declaredParts = effectInfoOf(id)?.parts ?? [];
+    const hasParts = declaredParts.length > 0 || Object.keys(effect?.parts ?? {}).length > 0;
+    if (hasParts) {
+      const parts = {};
+      for (const part of declaredParts) parts[part.key] = 1;
+      for (const [partKey, partVal] of Object.entries(effect?.parts ?? {})) {
+        if (declaredParts.length === 0 || declaredParts.some((p) => p.key === partKey)) parts[partKey] = partVal;
+      }
+      return { on: effect?.on ?? EFFECT_DEFAULT.on, parts };
+    }
     return { on: effect?.on ?? EFFECT_DEFAULT.on, strength: effect?.strength ?? EFFECT_DEFAULT.strength };
   };
 
-  /* An effect toggled mid-song rebuilds the scene (凝彩 clears its shots), so
-   * this goes out with the mode switch, at the same safe moment. */
-  const setEffects = (mode, rawEffects) => {
+  const partsDiffer = (nowParts = {}, nextParts = {}) => (
+    Object.entries(nextParts).some(([key, val]) => nowParts[key] !== val)
+  );
+
+  const setBeatEffects = (mode, rawEffects) => {
     const v = vis();
     if (!v) return {};
+    const descriptors = listBeatEffects(mode);
+    const cleaned = sanitizeEffects(mode, rawEffects, descriptors);
     const patch = {};
-    for (const [id, value] of Object.entries(sanitizeEffects(rawEffects, listBeatEffects(mode)))) {
+
+    for (const [id, value] of Object.entries(cleaned)) {
       const now = effectState(id);
-      const next = { on: value.on, strength: value.strength ?? now.strength };
-      if (next.on !== now.on || next.strength !== now.strength) patch[id] = next;
+      const nextOn = value.on ?? now.on;
+      if (now.parts) {
+        const nextParts = value.parts ?? {};
+        const changedParts = partsDiffer(now.parts, nextParts);
+        if (nextOn !== now.on || changedParts) {
+          patch[id] = {
+            on: nextOn,
+            ...(Object.keys(nextParts).length > 0 ? { parts: nextParts } : {}),
+          };
+        }
+      } else {
+        const nextStrength = value.strength ?? now.strength;
+        if (nextOn !== now.on || nextStrength !== now.strength) {
+          patch[id] = { on: nextOn, strength: nextStrength };
+        }
+      }
     }
+
     if (Object.keys(patch).length === 0) return {};
     const result = v.setBeatEffects(patch);
     if (!result.ok) return {};
-    return Object.fromEntries(result.state.effects.filter((effect) => patch[effect.id]).map((effect) => [effect.id, { on: effect.on, strength: effect.strength }]));
+
+    const out = {};
+    for (const effect of result.state?.effects ?? []) {
+      if (!patch[effect.id]) continue;
+      if (patch[effect.id].parts || Object.keys(effect.parts ?? {}).length > 0) {
+        out[effect.id] = { on: effect.on, parts: { ...(effect.parts ?? {}) } };
+      } else {
+        out[effect.id] = { on: effect.on, strength: effect.strength };
+      }
+    }
+    return out;
   };
 
-  // ------------------------------------------------------------ restore
+  // ------------------------------------------------------------ animationIntensity
 
-  /** Mode, every tuning we may touch and the beat effects, for "restore what I had". */
+  const getAnimationIntensity = () => {
+    if (!capabilities().animationIntensity) return 'normal';
+    const value = read((v) => v.getAnimationIntensity(), 'normal');
+    return VALID_INTENSITIES.includes(value) ? value : 'normal';
+  };
+
+  const setAnimationIntensity = (value) => {
+    if (!VALID_INTENSITIES.includes(value) || !capabilities().animationIntensity) return false;
+    const v = vis();
+    if (!v || getAnimationIntensity() === value) return false;
+    try {
+      const result = v.setAnimationIntensity(value);
+      if (!result.ok) return false;
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  // ------------------------------------------------------------ lazy snapshot & restore
+
+  /** Captures only the keys about to be modified for the first time, keeping storage tiny. */
+  const ensureLazySnapshot = async (store, { mode = false, tuningMode = null, fxIds = [], intensity = false } = {}) => {
+    if (!vis() || !store) return null;
+    const existing = await store.get('snapshot');
+    const snap = {
+      v: 2,
+      ...(existing ?? {}),
+      tunings: { ...(existing?.tunings ?? {}) },
+      effects: { ...(existing?.effects ?? {}) },
+    };
+    let dirty = false;
+
+    if (mode && snap.mode === undefined) {
+      const cur = getMode();
+      if (cur) {
+        snap.mode = cur;
+        dirty = true;
+      }
+    }
+    if (intensity && snap.intensity === undefined && capabilities().animationIntensity) {
+      snap.intensity = getAnimationIntensity();
+      dirty = true;
+    }
+    if (tuningMode && !(tuningMode in snap.tunings)) {
+      const info = infoOf(tuningMode);
+      if (info && Object.keys(info.tuning ?? {}).length > 0) {
+        const curTuning = getParams(tuningMode);
+        if (curTuning) {
+          snap.tunings[tuningMode] = { ...curTuning };
+          dirty = true;
+        }
+      }
+    }
+    for (const id of fxIds ?? []) {
+      if (id && !(id in snap.effects)) {
+        snap.effects[id] = effectState(id);
+        dirty = true;
+      }
+    }
+
+    if (dirty) await store.set('snapshot', snap);
+    return snap;
+  };
+
+  /** Full snapshot fallback (only touches currently active mode + any non-empty beatEffects if needed). */
   const snapshot = () => {
     if (!vis()) return null;
+    const curMode = getMode();
     const tunings = {};
-    for (const info of modeInfos()) {
-      if (MODE_PARAMS[info.id] && Object.keys(info.tuning ?? {}).length > 0) tunings[info.id] = readTuning(info.id);
+    if (curMode && Object.keys(infoOf(curMode)?.tuning ?? {}).length > 0) {
+      const curTuning = getParams(curMode);
+      if (curTuning) tunings[curMode] = { ...curTuning };
     }
-    const effects = Object.fromEntries((beatState()?.effects ?? [])
-      .filter((effect) => BEAT_EFFECTS[effect.id])
-      .map((effect) => [effect.id, { on: effect.on, strength: effect.strength }]));
-    return { mode: currentMode(), tunings, effects };
+    return {
+      v: 2,
+      mode: curMode,
+      ...(capabilities().animationIntensity ? { intensity: getAnimationIntensity() } : {}),
+      tunings,
+      effects: {},
+    };
   };
 
-  /* One counted write a second per kind: modes are put back one at a time. */
   const restore = async (saved) => {
     const v = vis();
     if (!saved || !v) return false;
-    for (const [mode, tuning] of Object.entries(saved.tunings ?? {})) {
-      const now = readTuning(mode);
+
+    let tuningWrites = 0;
+    for (const [mode, savedTuning] of Object.entries(saved.tunings ?? {})) {
+      const info = infoOf(mode);
+      if (!info || Object.keys(info.tuning ?? {}).length === 0) continue;
+      const now = getParams(mode);
       if (!now) continue;
-      const patch = fitToHost(mode, Object.fromEntries(Object.entries(tuning ?? {}).filter(([key, value]) => now[key] !== value)));
+      const diff = Object.fromEntries(
+        Object.entries(savedTuning ?? {}).filter(([key, value]) => now[key] !== value),
+      );
+      const patch = fitToHost(info.tuning, diff);
       if (Object.keys(patch).length === 0) continue;
+      if (tuningWrites > 0) await sleep(WRITE_GAP_MS);
       v.setTuning(mode, patch);
-      await sleep(WRITE_GAP_MS);
+      tuningWrites += 1;
     }
-    const effects = Object.fromEntries(Object.entries(saved.effects ?? {}).filter(([id, value]) => {
+
+    const effectsPatch = {};
+    for (const [id, savedFx] of Object.entries(saved.effects ?? {})) {
+      if (!savedFx) continue;
       const now = effectState(id);
-      return now.on !== value.on || now.strength !== value.strength;
-    }));
-    if (Object.keys(effects).length > 0) v.setBeatEffects(effects);
-    if (saved.mode && infoOf(saved.mode)) setMode(saved.mode);
+      if (savedFx.parts) {
+        if (now.on !== savedFx.on || partsDiffer(now.parts ?? {}, savedFx.parts)) {
+          effectsPatch[id] = { on: savedFx.on, parts: { ...savedFx.parts } };
+        }
+      } else if (now.on !== savedFx.on || now.strength !== savedFx.strength) {
+        effectsPatch[id] = { on: savedFx.on, strength: savedFx.strength };
+      }
+    }
+    if (Object.keys(effectsPatch).length > 0) v.setBeatEffects(effectsPatch);
+
+    if (saved.intensity && capabilities().animationIntensity) {
+      setAnimationIntensity(saved.intensity);
+    }
+    if (saved.mode && infoOf(saved.mode)) {
+      setMode(saved.mode);
+    }
     return true;
   };
 
-  /** True when `mode` is on and every value in `params` and `effects` (if given) is already set. */
-  const shows = (mode, params, effects) => {
-    if (currentMode() !== mode) return false;
-    const fx = sanitizeEffects(effects ?? {}, listBeatEffects(mode));
+  const shows = (mode, params, effects, intensity = null) => {
+    if (getMode() !== mode) return false;
+    if (intensity && capabilities().animationIntensity && getAnimationIntensity() !== intensity) return false;
+    const descriptors = listBeatEffects(mode);
+    const fx = sanitizeEffects(mode, effects ?? {}, descriptors);
     const fxShown = Object.entries(fx).every(([id, value]) => {
       const now = effectState(id);
-      return now.on === value.on && (value.strength === undefined || now.strength === value.strength);
+      if (value.on !== undefined && now.on !== value.on) return false;
+      if (now.parts) return !partsDiffer(now.parts, value.parts ?? {});
+      return value.strength === undefined || now.strength === value.strength;
     });
     if (!fxShown) return false;
-    const clean = sanitizeParams(mode, params ?? {});
+    const schema = infoOf(mode)?.tuning ?? {};
+    const clean = sanitizeParams(mode, params ?? {}, schema);
     if (Object.keys(clean).length === 0) return true;
-    const tuning = readTuning(mode);
+    const tuning = getParams(mode);
     return Boolean(tuning) && Object.entries(clean).every(([key, value]) => tuning[key] === value);
   };
 
+  const onModeChanged = (cb) => folium?.events?.on?.('visualizer.modeChanged', ({ mode, origin }) => cb(mode, origin)) ?? (() => {});
+  const onAnimationIntensityChanged = (cb) => folium?.events?.on?.('visualizer.animationIntensityChanged', ({ intensity, origin }) => cb(intensity, origin)) ?? (() => {});
+
   return {
     available,
+    capabilities,
     shows,
+    infoOf,
     listModes,
-    currentMode,
-    readTuning,
+    getMode,
+    currentMode: getMode,
+    getParams,
+    readTuning: getParams,
     setMode,
     setParams,
     beatMode,
     listBeatEffects,
     effectState,
-    setEffects,
+    getBeatEffects,
+    setBeatEffects,
+    setEffects: setBeatEffects,
+    getAnimationIntensity,
+    setAnimationIntensity,
     snapshot,
+    ensureLazySnapshot,
     restore,
-    /** A `visualizer.*Changed` origin that is this mod's own write. */
-    isOwnWrite: (origin) => origin?.kind === 'mod' && origin.modId === folium.modId,
+    onModeChanged,
+    onAnimationIntensityChanged,
+    isOwnWrite: (origin) => origin?.kind === 'mod' && origin.modId === folium?.modId,
   };
 };

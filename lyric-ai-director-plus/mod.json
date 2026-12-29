@@ -1,12 +1,22 @@
 {
-  "folium": 1,
+  "folium": 2,
   "id": "lyric-ai-director-plus",
   "name": "AI 歌词动画导演 Plus",
-  "version": "1.1.0",
+  "version": "2.0.0",
   "author": "wittyfunn（基于 duoduo1232/lyric-ai-director，MIT）",
-  "description": "让 AI 先读懂整首歌的情绪、意象和起伏，再在本地按模式画像打分选出候选，最后由 AI 定下最贴合的歌词动画模式和参数，只在歌词空隙里切换。支持任何兼容 OpenAI 接口的 AI（OpenAI、DeepSeek、通义千问、智谱、Kimi、豆包、硅基流动、OpenRouter、Gemini，或本机的 Ollama、LM Studio）。记住每首歌、提前准备队列里的下一首；打开 Folia 的智能动感后会一起安排鼓点效果；从你的手动修改和 👍 / 👎 里学习口味。只把歌名、歌手、专辑、歌词和播放器主题名发给你配置的接口，用量实时可见。",
+  "description": "听感双核 · 全模式防连撞歌词舞台导演。结合整首歌词结构与双层真实音频感知，在 20 个官方内置模式与全部已装第三方歌词模组中精准选角，通过动静×悲喜双轴硬护栏与 1 主 1 备记忆防连撞保证一歌一景；联动调节模式参数、智能动感分部鼓点与全局动效强度，支持选角室模组偏好与历史记忆迁移。支持任意兼容 OpenAI 接口的服务与本机模型，仅发送元数据、歌词与音频数值摘要，用量实时透明。",
   "client": "client.mjs",
   "preview": "preview.jpg",
-  "permissions": ["filesystem.data", "net.fetch", "visualizer.mode", "visualizer.tuning", "visualizer.beatEffects"],
-  "folia": ">=0.7.26"
+  "folia": ">=0.8.0",
+  "contexts": ["main"],
+  "secrets": ["apiKey"],
+  "permissions": [
+    "filesystem.data",
+    "net.fetch",
+    "visualizer.mode",
+    "visualizer.tuning",
+    "visualizer.beatEffects",
+    "visualizer.animationIntensity",
+    "stageLayers"
+  ]
 }
