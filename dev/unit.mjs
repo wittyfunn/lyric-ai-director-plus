@@ -7,7 +7,7 @@ import { MODE_PARAMS, buildDynamicSchema, sanitizeParams, paramSpecLine, sanitiz
 import { PROFILES, PROFILE_VERSION, TAGS } from '../src/profiles.mjs';
 import { MOD_MODE_PROFILES, createModeCatalog } from '../src/mode-catalog.mjs';
 import { buildSongContext, cleanLines, markChorus, songKeyOf } from '../src/song-context.mjs';
-import { rankModes } from '../src/ranker.mjs';
+import { rankModes, inferSongAxes, pickTopCandidates } from '../src/ranker.mjs';
 import { BRIEF_SYSTEM, buildBriefUser, DECIDE_SYSTEM, buildDecideUser, TUNE_SYSTEM, buildTuneUser } from '../src/prompts.mjs';
 import { isSafeMoment } from '../src/director.mjs';
 import { addFeedback, briefPrint, similarity, tasteBias, similarExamples, tasteSummary, describeItem, emptyTaste, TASTE_MAX } from '../src/taste.mjs';
@@ -475,6 +475,110 @@ test('ranking: a playful duet leans to cappella', () => {
   const { ranked } = rankModes(brief, allModes);
   console.log('    duet top5:', ranked.slice(0, 5).map((r) => `${r.id} ${r.score}`).join(', '));
   assert.equal(ranked[0].id, 'cappella');
+});
+
+test('Task 4: inferSongAxes, dual-axis hard guardrails, cooldown anti-repeat, casting weights and exhaustion fallback', () => {
+  const full20 = Object.keys(PROFILES);
+  const catalog = createModeCatalog();
+
+  // 1) inferSongAxes: explicit brief fields, legacy deterministic inference, and audio override ("丧词炸曲")
+  assert.deepEqual(
+    inferSongAxes({ pace: 'static', valence: 'melancholic', energy: { overall: 0.2 } }, null),
+    { pace: 'static', valence: 'melancholic', audioOverrode: false },
+  );
+  assert.deepEqual(
+    inferSongAxes({ tags: ['伤感', '孤独'], energy: { overall: 0.25 }, visual: { motion: 0.25 } }, null),
+    { pace: 'static', valence: 'melancholic', audioOverrode: false },
+  );
+  assert.deepEqual(
+    inferSongAxes({ pace: 'static', valence: 'melancholic', energy: { overall: 0.3 } }, { ph: 'd', e: 0.78 }),
+    { pace: 'dynamic', valence: 'melancholic', audioOverrode: true },
+  );
+
+  // 2) Energy hard guardrail: dynamic song blocks all pace === 'static' modes (monet, nebbia, miro, still)
+  const highEnergyBrief = {
+    pace: 'dynamic', valence: 'neutral', tags: ['摇滚', '激昂'],
+    energy: { overall: 0.88 }, visual: { motion: 0.85, density: 0.65, warmth: 0.5, space: 0.6, story: 0.6 },
+  };
+  const dynRes = rankModes(highEnergyBrief, full20, { profileOf: catalog.profileOf, isModMode: catalog.isModMode });
+  assert.equal(dynRes.guardRelaxed, 'none');
+  for (const staticId of ['monet', 'nebbia', 'miro', 'still']) {
+    assert.equal(dynRes.ranked.some((r) => r.id === staticId), false, `${staticId} must be blocked for dynamic song`);
+  }
+
+  // 3) Valence hard guardrail: melancholic song blocks all valence === 'upbeat' modes (cappella, hanabi, tempera, tune, mod:dopamine:stage)
+  const sadBrief = {
+    pace: 'medium', valence: 'melancholic', tags: ['伤感', '离别', '抒情'],
+    energy: { overall: 0.4 }, visual: { motion: 0.35, density: 0.4, warmth: 0.55, space: 0.5, story: 0.8 },
+  };
+  const sadRes = rankModes(sadBrief, [...full20, 'mod:dopamine:stage'], { profileOf: catalog.profileOf, isModMode: catalog.isModMode });
+  assert.equal(sadRes.guardRelaxed, 'none');
+  for (const upbeatId of ['cappella', 'hanabi', 'tempera', 'tune', 'mod:dopamine:stage']) {
+    assert.equal(sadRes.ranked.some((r) => r.id === upbeatId), false, `${upbeatId} must be blocked for melancholic song`);
+  }
+
+  // 4) Cooldown anti-repeat penalties [-0.45, -0.22, -0.10, -0.04]: 2nd place overtakes just-played 1st place
+  const baseSad = rankModes(sadBrief, full20, { profileOf: catalog.profileOf }).ranked;
+  const firstId = baseSad[0].id;
+  const secondId = baseSad[1].id;
+  const slots = ['fume', 'classic', 'claddagh', 'machi'].filter((id) => id !== firstId && id !== secondId).slice(0, 3);
+  const cooled = rankModes(sadBrief, full20, {
+    profileOf: catalog.profileOf,
+    recentModes: [firstId, ...slots],
+  }).ranked;
+  assert.equal(cooled[0].id, secondId, `expected ${secondId} to overtake ${firstId} after -0.45 cooldown`);
+  assert.equal(cooled.find((r) => r.id === firstId).cooldownPenalty, 0.45);
+  assert.equal(cooled.find((r) => r.id === slots[0]).cooldownPenalty, 0.22);
+  assert.equal(cooled.find((r) => r.id === slots[1]).cooldownPenalty, 0.1);
+  assert.equal(cooled.find((r) => r.id === slots[2]).cooldownPenalty, 0.04);
+
+  const top4 = pickTopCandidates(cooled, [cooled[0].id, cooled[1].id], 4);
+  assert.equal(top4.length, 4);
+  assert.ok(top4.filter((item) => ![cooled[0].id, cooled[1].id].includes(item.id)).length >= 2);
+
+  // 5) Casting room weights & ban
+  const casting = {
+    strategy: 'mod',
+    prefs: {
+      [firstId]: { status: 'ban' },
+      'mod:huajian:stage': { status: 'fav' },
+    },
+  };
+  const castRes = rankModes(sadBrief, [...full20, 'mod:huajian:stage'], {
+    profileOf: catalog.profileOf,
+    isModMode: catalog.isModMode,
+    casting,
+  });
+  assert.equal(castRes.ranked.some((r) => r.id === firstId), false);
+  assert.ok(castRes.banned.includes(firstId));
+  const hjItem = castRes.ranked.find((r) => r.id === 'mod:huajian:stage');
+  assert.equal(hjItem.castingBoost, 0.2); // +0.12 fav + 0.08 strategy==='mod'
+
+  // 6) Review Focus #2: Guardrail candidate exhaustion fallback (relax valence first, then energy)
+  // For sad + dynamic song, strict allows non-static & non-upbeat modes. Ban all of them except 1, leaving upbeat modes available.
+  const sadDynBrief = {
+    pace: 'dynamic', valence: 'melancholic', tags: ['摇滚', '伤感'],
+    energy: { overall: 0.8 }, visual: { motion: 0.8, density: 0.6, warmth: 0.4, space: 0.6, story: 0.6 },
+  };
+  const strictSurvivors = rankModes(sadDynBrief, full20, { profileOf: catalog.profileOf }).ranked.map((r) => r.id);
+  const heavyBans = Object.fromEntries(strictSurvivors.slice(1).map((id) => [id, { status: 'ban' }]));
+  const valenceRelaxed = rankModes(sadDynBrief, full20, {
+    profileOf: catalog.profileOf,
+    casting: { strategy: 'balanced', prefs: heavyBans },
+  });
+  assert.equal(valenceRelaxed.guardRelaxed, 'valence');
+  assert.ok(valenceRelaxed.ranked.length >= 2);
+  assert.equal(valenceRelaxed.ranked[0].id, strictSurvivors[0], 'strict survivor ranks above relaxed fallback');
+
+  // Now also ban all upbeat non-static modes so only 1 non-static mode + static modes remain -> relaxes energy too ('both')
+  const nonStaticAll = full20.filter((id) => PROFILES[id].pace !== 'static');
+  const extremeBans = Object.fromEntries(nonStaticAll.slice(1).map((id) => [id, { status: 'ban' }]));
+  const bothRelaxed = rankModes(sadDynBrief, full20, {
+    profileOf: catalog.profileOf,
+    casting: { strategy: 'balanced', prefs: extremeBans },
+  });
+  assert.equal(bothRelaxed.guardRelaxed, 'both');
+  assert.ok(bothRelaxed.ranked.length >= 2);
 });
 
 test('decision prompt carries top-3 detail and the rest as one-liners', () => {
