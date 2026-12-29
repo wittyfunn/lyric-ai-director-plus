@@ -523,15 +523,45 @@ const castingDetails = document.querySelector('#panel details.casting');
 check('选角室默认折叠不打扰日常听歌', castingDetails && castingDetails.open === false);
 const favBtn = [...document.querySelectorAll('#panel details.casting button')].find((b) => b.textContent === '⭐ 常用');
 const banBtns = [...document.querySelectorAll('#panel details.casting button')].filter((b) => b.textContent === '🚫 不用');
+favBtn?.focus?.();
 favBtn?.click();
 await sleep(40);
+banBtns[banBtns.length - 1]?.focus?.();
 banBtns[banBtns.length - 1]?.click();
 await sleep(40);
 const savedCasting = JSON.parse(storage.get('casting') ?? '{}');
-check('选角室交互：点击“⭐ 常用”与“🚫 不用”即时落盘生效',
+check('选角室交互：点击“⭐ 常用”与“🚫 不用”（含按钮聚焦态）即时落盘并刷新高亮',
   Object.values(savedCasting.prefs ?? {}).some((p) => p.status === 'fav')
-  && Object.values(savedCasting.prefs ?? {}).some((p) => p.status === 'ban'),
+  && Object.values(savedCasting.prefs ?? {}).some((p) => p.status === 'ban')
+  && [...document.querySelectorAll('#panel details.casting button')].some((b) => b.textContent === '⭐ 常用' && b.className.includes('active')),
   JSON.stringify(savedCasting));
+
+const mkEvt = (type) => (typeof Event === 'function' ? new Event(type, { bubbles: true }) : { type });
+const noteBtn = [...document.querySelectorAll('#panel details.casting button')].find((b) => b.textContent === '备注');
+noteBtn?.focus?.();
+noteBtn?.click();
+const noteInput = document.querySelector('#panel details.casting input');
+if (noteInput) {
+  noteInput.focus?.();
+  noteInput.value = '古风慢歌专属测试';
+}
+const saveNoteBtn = [...document.querySelectorAll('#panel details.casting button')].find((b) => b.textContent === '保存备注');
+const panelAdRoot = document.querySelector('#panel div.ad');
+const castingBodyEl = castingDetails?.children?.[1];
+panelAdRoot?.dispatchEvent(mkEvt('pointerdown'));
+saveNoteBtn?.focus?.();
+castingBodyEl?.dispatchEvent(mkEvt('focusout'));
+await sleep(15);
+panelAdRoot?.dispatchEvent(mkEvt('pointerup'));
+const saveStillMounted = Boolean(saveNoteBtn && document.getElementById('panel').contains(saveNoteBtn));
+if (saveStillMounted) saveNoteBtn.click();
+await sleep(40);
+const savedCastingWithNote = JSON.parse(storage.get('casting') ?? '{}');
+check('选角室备注与防吞点击：按钮聚焦可正常展开输入框，pointerdown→focusout→pointerup→click 链完整保存备注',
+  Boolean(noteInput)
+  && saveStillMounted
+  && Object.values(savedCastingWithNote.prefs ?? {}).some((p) => p.note === '古风慢歌专属测试')
+  && document.querySelector('#panel details.casting')?.textContent.includes('古风慢歌专属测试'));
 legacyFileContent = JSON.stringify({
   'decisions:online:netease:777': { mode: 'machi', params: { cameraIntensity: 1.3 }, reason: '旧版初代记忆', at: 1000 },
   'song:netease:dead888': { d: { mode: 'mod:removed-mod:stage', params: {}, reason: '已卸载' } },

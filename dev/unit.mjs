@@ -1363,9 +1363,10 @@ test('Task 8: zero-drop panel rendering, 2000ms pointer guard, plain-language re
   renderSubs.forEach((fn) => fn());
   assert.doesNotMatch(root.textContent, /按下期间的新歌/, 'DOM must not rebuild while pointer is held');
 
-  // Release pointerup -> flushes immediately!
+  // Release pointerup -> schedules flush on next macrotask so click on live DOM is never swallowed
   panelRoot.dispatchEvent({ type: 'pointerup' });
-  assert.match(root.textContent, /按下期间的新歌/, 'DOM flushes immediately on pointerup');
+  await new Promise((r) => setTimeout(r, 15));
+  assert.match(root.textContent, /按下期间的新歌/, 'DOM flushes on next macrotask after pointerup');
 
   // Now simulate host swallowing pointerup for > 2000ms -> must auto-unlock and render!
   panelRoot.dispatchEvent({ type: 'pointerdown' });
@@ -1854,6 +1855,145 @@ test('Blind Review Regression Suite: P0-1/P0-2, P1-1..P1-7, P2-1..P2-4 and mod.j
   await new Promise((r) => setTimeout(r, 20));
   assert.match(shadowContainer.textContent, /AI认识/, 'casting list refreshes on focusout without locking stale signature');
   disposeShadowPanel();
+});
+
+test('Round-2 Blind Review Regressions: button focus inside casting room & pointerup->click non-swallowing', async () => {
+  const { doc: sDoc, root: shadowContainer } = createMiniDom();
+  const shadowRoot = { activeElement: null };
+  shadowContainer.getRootNode = () => shadowRoot;
+  sDoc.activeElement = { tagName: 'FOLIUM-PANEL-HOST' };
+
+  let lockClicks = 0;
+  const savedPrefs = [];
+  let pState = {
+    current: {
+      key: 'netease:r2',
+      song: { title: '测试曲', artist: '歌手' },
+      phase: 'applied',
+      message: '',
+      locked: false,
+      audioBadge: 'lyrics-only',
+      decision: { mode: 'machi', intensity: 'normal', reason: '合适', confidence: 0.9 },
+      brief: null,
+      ranked: [],
+      usage: { calls: 0, input: 0, output: 0, cached: 0, cost: 0 },
+    },
+    next: null,
+    totals: { calls: 0, input: 0, output: 0, cached: 0, cost: 0 },
+    describingMods: false,
+    beat: 'off',
+    intensity: 'normal',
+    intensitySupported: true,
+    casting: { strategy: 'balanced', prefs: {} },
+    modes: [{ id: 'mod:x:1', label: '模组X', kind: 'mod', source: 'unknown', baseSource: 'unknown', status: 'normal', note: '' }],
+  };
+  const pSubs = new Set();
+  const notify = () => pSubs.forEach((fn) => fn());
+  const pDir = {
+    getState: () => pState,
+    onRender: (fn) => { pSubs.add(fn); return () => pSubs.delete(fn); },
+    getTaste: () => ({ items: [], summary: '' }),
+    decideNow: async () => 'ok',
+    restoreSnapshot: async () => 'ok',
+    testConnection: async () => ({}),
+    toggleLockCurrent: async () => {
+      lockClicks += 1;
+      pState = structuredClone(pState);
+      pState.current.locked = !pState.current.locked;
+      notify();
+      return 'ok';
+    },
+    feedback: async () => 'ok',
+    chooseMode: async () => 'ok',
+    setCastingStrategy: async () => 'ok',
+    setCastingPref: async (id, patch) => {
+      savedPrefs.push({ id, patch });
+      pState = structuredClone(pState);
+      const m = pState.modes.find((item) => item.id === id);
+      if (m) {
+        if (patch.status !== undefined) m.status = patch.status;
+        if (patch.note !== undefined) m.note = patch.note;
+      }
+      pState.casting.prefs[id] = { ...(pState.casting.prefs[id] ?? {}), ...patch };
+      notify();
+      return '已保存';
+    },
+    redescribeMods: async () => 'ok',
+    importLegacyData: async () => 'ok',
+    clearTaste: async () => 'ok',
+  };
+
+  const findNodes = (node, pred, acc = []) => {
+    if (pred(node)) acc.push(node);
+    for (const c of node.children ?? []) findNodes(c, pred, acc);
+    return acc;
+  };
+
+  const dispose = mountPanel(shadowContainer, { locale: 'zh-CN', onDispose: () => {} }, pDir);
+  const panelNode = shadowContainer.children.find((c) => c.className === 'ad') ?? shadowContainer;
+  const castingDetailsNode = findNodes(shadowContainer, (n) => n.tagName === 'DETAILS')[0];
+  const castingBodyNode = castingDetailsNode.children[1];
+
+  // 1) Clicking 3-state button ('⭐ 常用') focuses that BUTTON in Chromium before click fires -> must still re-render highlight
+  const favBtn = findNodes(castingBodyNode, (n) => n.tagName === 'BUTTON' && n.textContent === '⭐ 常用')[0];
+  shadowRoot.activeElement = favBtn;
+  favBtn.dispatchEvent({ type: 'click' });
+  await new Promise((r) => setTimeout(r, 10));
+  const favBtnAfter = findNodes(castingBodyNode, (n) => n.tagName === 'BUTTON' && n.textContent === '⭐ 常用')[0];
+  assert.match(favBtnAfter.className, /\bactive\b/, '3-state button must refresh active highlight even when button is activeElement');
+
+  // 2) Clicking '备注' button focuses noteBtn -> must still re-render castingBody and expand note <input>
+  const noteBtn = findNodes(castingBodyNode, (n) => n.tagName === 'BUTTON' && n.textContent === '备注')[0];
+  shadowRoot.activeElement = noteBtn;
+  noteBtn.dispatchEvent({ type: 'click' });
+  const noteInput = findNodes(castingBodyNode, (n) => n.tagName === 'INPUT')[0];
+  assert.ok(noteInput, 'clicking 备注 with activeElement=noteBtn must expand note input');
+
+  // 3) User types in noteInput while background describeMods updates state -> input stays intact;
+  //    then user clicks '保存备注' via real pointerdown -> focusout -> pointerup -> click chain -> click must NOT be swallowed!
+  shadowRoot.activeElement = noteInput;
+  noteInput.value = '古风慢歌专属';
+  pState = structuredClone(pState);
+  pState.modes[0].source = 'ai';
+  pState.modes[0].baseSource = 'ai';
+  notify();
+  assert.equal(findNodes(castingBodyNode, (n) => n.tagName === 'INPUT')[0], noteInput, 'focused INPUT remains protected');
+
+  const saveBtn = findNodes(castingBodyNode, (n) => n.tagName === 'BUTTON' && n.textContent === '保存备注')[0];
+  panelNode.dispatchEvent({ type: 'pointerdown' });
+  shadowRoot.activeElement = saveBtn; // mousedown shifts focus from input to saveBtn
+  castingBodyNode.dispatchEvent({ type: 'focusout' });
+  await new Promise((r) => setTimeout(r, 10)); // focusout timer runs during pointer hold -> sets deferredRender = true
+
+  panelNode.dispatchEvent({ type: 'pointerup' });
+  assert.equal(shadowContainer.contains(saveBtn), true, 'saveBtn must remain connected synchronously after pointerup so click fires');
+  if (shadowContainer.contains(saveBtn)) {
+    saveBtn.dispatchEvent({ type: 'click' });
+  }
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(savedPrefs.some((c) => c.id === 'mod:x:1' && c.patch.note === '古风慢歌专属'), true, 'saveBtn click must not be swallowed');
+  assert.equal(findNodes(castingBodyNode, (n) => n.tagName === 'INPUT').length, 0, 'note input collapses after saving');
+  assert.match(castingBodyNode.textContent, /古风慢歌专属/, 'saved note is rendered');
+  assert.match(castingBodyNode.textContent, /AI认识/, 'deferred background update is also flushed');
+
+  // 4) Main panel button: pointerdown -> background state mutation -> pointerup -> click chain must NOT swallow click
+  const lockBtn = findNodes(shadowContainer, (n) => n.tagName === 'BUTTON' && n.textContent.includes('锁定这首歌'))[0];
+  assert.ok(lockBtn, 'lock button present');
+  panelNode.dispatchEvent({ type: 'pointerdown' });
+  pState = structuredClone(pState);
+  pState.current.message = '按住鼠标期间到的后台状态';
+  notify();
+  panelNode.dispatchEvent({ type: 'pointerup' });
+  assert.equal(shadowContainer.contains(lockBtn), true, 'main view button must stay mounted across pointerup until click completes');
+  if (shadowContainer.contains(lockBtn)) {
+    lockBtn.dispatchEvent({ type: 'click' });
+  }
+  assert.equal(lockClicks, 1, 'lock button click handler executed without being swallowed');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.match(shadowContainer.textContent, /按住鼠标期间到的后台状态/, 'deferred state update flushed after click macrotask');
+  assert.match(shadowContainer.textContent, /🔓 取消锁定/, 'click mutation also rendered');
+
+  dispose();
 });
 
 for (const run of pending) await run();

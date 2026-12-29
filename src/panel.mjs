@@ -214,12 +214,20 @@ export const mountPanel = (container, ctx, arg3, arg4 = null) => {
   let disposed = false;
   let pointerHeld = false;
   let pointerGuardTimer = null;
+  let releaseFlushTimer = null;
+  let focusOutTimer = null;
   let deferredRender = false;
   let lastSignature = '';
   let lastCastingSignature = '';
   let expandedNoteModeId = null;
 
+  const EDITABLE_CASTING_TAGS = new Set(['INPUT', 'TEXTAREA', 'SELECT']);
   const getActiveElement = () => container?.getRootNode?.()?.activeElement ?? doc?.activeElement ?? null;
+  const isEditingCastingInput = () => {
+    const activeEl = getActiveElement();
+    const tag = String(activeEl?.tagName ?? '').toUpperCase();
+    return Boolean(activeEl && EDITABLE_CASTING_TAGS.has(tag) && castingBody.contains?.(activeEl));
+  };
   const computeCastingSignature = (state) => JSON.stringify({
     dm: Boolean(state?.describingMods),
     cs: state?.casting,
@@ -613,8 +621,7 @@ export const mountPanel = (container, ctx, arg3, arg4 = null) => {
     }
 
     if (castingChanged) {
-      const activeEl = getActiveElement();
-      if (!activeEl || !castingBody.contains?.(activeEl)) {
+      if (!isEditingCastingInput()) {
         lastCastingSignature = castingSig;
         renderCastingRoom(state);
       }
@@ -622,13 +629,15 @@ export const mountPanel = (container, ctx, arg3, arg4 = null) => {
   };
 
   castingBody.addEventListener('focusout', () => {
-    setTimeout(() => {
+    if (focusOutTimer) clearTimeout(focusOutTimer);
+    focusOutTimer = setTimeout(() => {
+      focusOutTimer = null;
       if (disposed) return;
-      const activeEl = getActiveElement();
-      if (!activeEl || !castingBody.contains?.(activeEl)) {
+      if (!isEditingCastingInput()) {
         flushRender();
       }
     }, 0);
+    focusOutTimer.unref?.();
   });
 
   const releasePointerHold = () => {
@@ -638,11 +647,22 @@ export const mountPanel = (container, ctx, arg3, arg4 = null) => {
     }
     if (!pointerHeld) return;
     pointerHeld = false;
-    if (deferredRender) flushRender();
+    if (deferredRender) {
+      if (releaseFlushTimer) clearTimeout(releaseFlushTimer);
+      releaseFlushTimer = setTimeout(() => {
+        releaseFlushTimer = null;
+        if (!disposed && !pointerHeld && deferredRender) flushRender();
+      }, 0);
+      releaseFlushTimer.unref?.();
+    }
   };
 
   root.addEventListener('pointerdown', () => {
     pointerHeld = true;
+    if (releaseFlushTimer) {
+      clearTimeout(releaseFlushTimer);
+      releaseFlushTimer = null;
+    }
     if (pointerGuardTimer) clearTimeout(pointerGuardTimer);
     pointerGuardTimer = setTimeout(() => {
       pointerGuardTimer = null;
@@ -665,6 +685,14 @@ export const mountPanel = (container, ctx, arg3, arg4 = null) => {
     if (pointerGuardTimer) {
       clearTimeout(pointerGuardTimer);
       pointerGuardTimer = null;
+    }
+    if (releaseFlushTimer) {
+      clearTimeout(releaseFlushTimer);
+      releaseFlushTimer = null;
+    }
+    if (focusOutTimer) {
+      clearTimeout(focusOutTimer);
+      focusOutTimer = null;
     }
     unsubDirector?.();
   };
