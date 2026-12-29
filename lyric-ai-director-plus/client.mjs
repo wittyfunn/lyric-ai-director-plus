@@ -1,19 +1,16 @@
-// AI 歌词动画导演 Plus 1.1.0 — built from src/ by dev/build.mjs; edit src/, not this file.
+// AI 歌词动画导演 Plus 2.0.0 — built from src/ by dev/build.mjs; edit src/, not this file.
 // Source modules are kept in separate scopes below, in dependency order.
 
 // ---- src/params.mjs
 const __params = (() => {
-// Parameter whitelist, ranges and switch dependencies for the builtin modes.
-// MODE_PARAMS and PARAM_GATES are taken from duoduo1232/lyric-ai-director
-// (MIT, https://github.com/duoduo1232/lyric-ai-director): ranges mirror what the
-// host setters clamp to, gates were read off the renderer source by that author.
-// Added here: `hanabi` (found in Folia 0.7.22 by M0; no tunables known yet, so
-// it can be chosen but not tuned), the 0.7.23 tempera depth values, the beat
-// effects of 智能动感 (BEAT_EFFECTS), and the helpers the director needs.
+// Dynamic host schema + static Chinese semantic enrichment for builtin modes.
+// Folia's `folium.visualizer.listModes()` is the sole runtime authority for
+// writable tuning keys, ranges/choices, and beat effects (including `parts`).
+// Static tables below enrich builtin knobs with Chinese explanations and switch
+// dependency gates (`PARAM_GATES` / `EFFECT_GATES`).
 
 const MODE_PARAMS = {
   classic: {
-    setter: 'handleSetClassicTuning',
     params: {
       enableWordRotation: { kind: 'boolean', zh: '逐字旋转' },
       breathingFloatMultiplier: { kind: 'number', min: 0, max: 2, zh: '呼吸浮动' },
@@ -22,9 +19,6 @@ const MODE_PARAMS = {
     },
   },
   cadenza: {
-    setter: 'handleSetCadenzaTuning',
-    // 心象没有设置面板，宿主 setter 只做 {...prev, ...patch} 合并（无 clamp），
-    // 这里的范围是模组自定的合理区间；每次写入宿主都会把 beamIntensity 归零。
     params: {
       fontScale: { kind: 'number', min: 0.6, max: 2, zh: '字号' },
       widthRatio: { kind: 'number', min: 0.3, max: 1, zh: '行宽占比' },
@@ -33,7 +27,6 @@ const MODE_PARAMS = {
     },
   },
   partita: {
-    setter: 'handleSetPartitaTuning',
     params: {
       showGuideLines: { kind: 'boolean', zh: '参考线' },
       useSemanticLayout: { kind: 'boolean', zh: '语义排版' },
@@ -42,7 +35,6 @@ const MODE_PARAMS = {
     },
   },
   fume: {
-    setter: 'handleSetFumeTuning',
     params: {
       hidePrintSymbols: { kind: 'boolean', zh: '隐藏印刷符号' },
       disableGeometricBackground: { kind: 'boolean', zh: '关闭几何背景' },
@@ -55,7 +47,6 @@ const MODE_PARAMS = {
     },
   },
   claddagh: {
-    setter: 'handleSetCladdaghTuning',
     params: {
       focusScaleRatio: { kind: 'number', min: 0, max: 1.5, zh: '聚焦缩放' },
       radiusScale: { kind: 'number', min: 0.5, max: 1.5, zh: '环半径' },
@@ -65,7 +56,6 @@ const MODE_PARAMS = {
     },
   },
   cappella: {
-    setter: 'handleSetCappellaTuning',
     params: {
       showEmoMessages: { kind: 'boolean', zh: '表情消息' },
       emojiPackSource: { kind: 'select', options: ['builtin', 'custom'], zh: '表情包来源' },
@@ -73,7 +63,6 @@ const MODE_PARAMS = {
     },
   },
   tilt: {
-    setter: 'handleSetTiltTuning',
     params: {
       splitProbability: { kind: 'number', min: 0, max: 1, zh: '裂开概率' },
       tiltStyleProbability: { kind: 'number', min: 0, max: 1, zh: '倾斜样式概率' },
@@ -81,7 +70,6 @@ const MODE_PARAMS = {
     },
   },
   monet: {
-    setter: 'handleSetMonetTuning',
     params: {
       keywordColoringEnabled: { kind: 'boolean', zh: '关键词着色' },
       audioStyle: { kind: 'select', options: ['bar', 'line'], zh: '音频样式' },
@@ -92,7 +80,6 @@ const MODE_PARAMS = {
     },
   },
   diorama: {
-    setter: 'handleSetDioramaTuning',
     params: {
       cameraSpeed: { kind: 'number', min: 0.55, max: 1.85, zh: '镜头速度' },
       motionAmount: { kind: 'number', min: 0.4, max: 1.6, zh: '运动量' },
@@ -112,7 +99,6 @@ const MODE_PARAMS = {
     },
   },
   pendolo: {
-    setter: 'handleSetPendoloTuning',
     params: {
       arcRadius: { kind: 'number', min: 0.25, max: 0.8, zh: '弧半径' },
       arcAngleDeg: { kind: 'number', min: 40, max: 160, zh: '弧角度' },
@@ -125,7 +111,6 @@ const MODE_PARAMS = {
     },
   },
   sonnet: {
-    setter: 'handleSetSonnetTuning',
     params: {
       cameraIntensity: { kind: 'number', min: 0, max: 2, zh: '相机强度' },
       typographyMotion: { kind: 'number', min: 0, max: 2, zh: '字体运动' },
@@ -150,13 +135,11 @@ const MODE_PARAMS = {
     },
   },
   tempera: {
-    setter: 'handleSetTemperaTuning',
     params: {
       cameraIntensity: { kind: 'number', min: 0, max: 2, zh: '相机强度' },
       glyphMotion: { kind: 'number', min: 0, max: 2, zh: '逐字入场' },
       wholeLineLyrics: { kind: 'boolean', zh: '整行不切分' },
       glyphSettleStretch: { kind: 'number', min: 0, max: 1, zh: '逐字入场时序' },
-      // Folia 0.7.23: the depth of 墨染奥行, live only while that beat effect plays.
       depthOfField: { kind: 'number', min: 0, max: 2, zh: '景深' },
       depthPan: { kind: 'number', min: 0, max: 2, zh: '镜头平移' },
       glyphDepth: { kind: 'number', min: 0, max: 2, zh: '歌词远近' },
@@ -176,7 +159,6 @@ const MODE_PARAMS = {
     },
   },
   lumiere: {
-    setter: 'handleSetLumiereTuning',
     params: {
       lightIntensity: { kind: 'number', min: 0.3, max: 2, zh: '光强' },
       audioResponse: { kind: 'number', min: 0, max: 2, zh: '随音乐变亮' },
@@ -202,24 +184,54 @@ const MODE_PARAMS = {
       renderQuality: { kind: 'select', options: ['full', 'balanced', 'low'], zh: '画质' },
     },
   },
-  still: { setter: null, params: {} },
-  hanabi: { setter: null, params: {} },
+  machi: {
+    params: {
+      themeColorMix: { kind: 'number', min: 0, max: 1, zh: '主题色占比' },
+      cameraIntensity: { kind: 'number', min: 0, max: 2, zh: '移轴运镜力度' },
+      depthOfField: { kind: 'number', min: 0, max: 2, zh: '微缩景深' },
+    },
+  },
+  nebbia: {
+    params: {
+      fogDensity: { kind: 'number', min: 0, max: 2, zh: '车窗雾气浓度' },
+      rainAmount: { kind: 'number', min: 0, max: 2, zh: '雨滴密度' },
+      themeColorMix: { kind: 'number', min: 0, max: 1, zh: '主题色占比' },
+    },
+  },
+  metaphor: {
+    params: {
+      halftone: { kind: 'number', min: 0, max: 1, zh: '半调网点' },
+      grain: { kind: 'number', min: 0, max: 1, zh: '粗颗粒' },
+      themeColorMix: { kind: 'number', min: 0, max: 1, zh: '主题色占比' },
+    },
+  },
+  tune: {
+    params: {
+      themeColorMix: { kind: 'number', min: 0, max: 1, zh: '主题色占比' },
+    },
+  },
+  miro: {
+    params: {
+      snowNight: { kind: 'boolean', zh: '雪夜模式' },
+      rippleIntensity: { kind: 'number', min: 0, max: 2, zh: '纸面波纹强度' },
+      themeColorMix: { kind: 'number', min: 0, max: 1, zh: '主题色占比' },
+    },
+  },
+  still: { params: {} },
+  hanabi: { params: {} },
 };
 
 const PARAM_GATES = {
   classic: {
-    // wordSpacing is only consumed by the modern layout.
     wordSpacing: { key: 'useLegacyLayout', mustBe: false },
   },
   cappella: {
-    // The emoji pool is only reached from the emo-message branch.
     emojiPackSource: { key: 'showEmoMessages', mustBe: true },
   },
   monet: {
     audioStyle: { key: 'showAudioVisualization', mustBe: true },
   },
   pendolo: {
-    // The whole clockwork canvas (line glow included) is skipped at 'none'.
     enableLineGlow: { key: 'showGearDecor', not: 'none', setTo: 'subtle' },
   },
   sonnet: {
@@ -230,7 +242,6 @@ const PARAM_GATES = {
     postProcessVignette: { key: 'postProcessEnabled', mustBe: true },
     postProcessLensDistortion: { key: 'postProcessEnabled', mustBe: true },
     postProcessLensDispersion: { key: 'postProcessEnabled', mustBe: true },
-    // MG density needs the background layer, which 'only text' hides entirely.
     mgDensity: [
       { key: 'showBackgroundMg', mustBe: true },
       { key: 'showOnlyText', mustBe: false },
@@ -256,7 +267,6 @@ const PARAM_GATES = {
     gradientIntensity: { key: 'gradientEnabled', mustBe: true },
   },
   lumiere: {
-    // `textOnly` stops the whole graphics group from rendering.
     themeIcons: { key: 'textOnly', mustBe: false },
     echo: { key: 'textOnly', mustBe: false },
     frontBokeh: { key: 'textOnly', mustBe: false },
@@ -270,19 +280,10 @@ const PARAM_GATES = {
   },
 };
 
-/* Values that only show while a beat effect plays (not a tuning switch, so not
- * in PARAM_GATES: nothing here can turn it on, and writing them is harmless). */
 const EFFECT_GATES = {
   tempera: { depthOfField: 'tempera.inkFlash', depthPan: 'tempera.inkFlash', glyphDepth: 'tempera.inkFlash' },
 };
 
-/*
- * 智能动感 (Folia 0.7.23 `smartBeat`): per-mode effects driven by the beats
- * beat_this finds or the drums HTDemucs separates. Each is { on, strength 0~2 };
- * one never set counts as on at strength 1, and none plays while the global
- * switch is off. Ids come from the live registry (retired ones are skipped);
- * this table only adds what the model needs to judge them.
- */
 const BEAT_EFFECTS = {
   'tempera.inkFlash': { zh: '墨染奥行', source: 'drums',
     effect: '底鼓、军鼓打下时一团强调色墨渍晕开；同时给画面加景深、镜头平移和歌词远近（depthOfField/depthPan/glyphDepth 只在它开着时生效）' },
@@ -291,39 +292,22 @@ const BEAT_EFFECTS = {
   'pendolo.drumhead': { zh: '仿真鼓面', source: 'drums', effect: '底鼓让表盘鼓起、重拍震屏，军鼓让表盘倾斜，镲片点亮刻度' },
   'hanabi.beatBursts': { zh: '随拍烟花', source: 'beats', effect: '每拍天空开一朵小烟花，小节第一拍升空大烟花，拍越重开得越大' },
   'hanabi.beatPulse': { zh: '随拍推镜', source: 'beats', effect: '整个画面每拍推近一下、轻轻一摆，小节第一拍推得更深' },
+  'machi.neonPulse': { zh: '霓虹脉动', source: 'beats', effect: '微缩街景的霓虹招牌随节拍呼吸明灭' },
+  'machi.drumRipple': { zh: '鼓声涟漪', source: 'drums', effect: '街面水洼随底鼓与军鼓泛开涟漪' },
+  'machi.screenFlash': { zh: '街灯闪映', source: 'drums', effect: '重鼓击下时画面泛起一瞬街灯暖光' },
+  'nebbia.drizzleRide': { zh: '疏雨轻车', source: 'stems', effect: '雨势随人声起伏、车身随底鼓微颠' },
+  'nebbia.snowRide': { zh: '风雪夜归', source: 'stems', effect: '飘雪随人声轻舞、车窗随鼓点微颤' },
+  'nebbia.aquaBeat': { zh: '水痕随拍', source: 'beats', effect: '车窗凝水与雾痕随节拍滑落' },
+  'metaphor.annihilation': { zh: '湮灭硬切', source: 'beats', effect: '融球与半调网点在重拍瞬间硬切重组，冲击感强' },
+  'tune.actorBeat': { zh: '律动小人', source: 'beats', effect: '地平线小角色与场景元素随节拍点头互动' },
 };
 
 const EFFECT_DEFAULT = { on: true, strength: 1 };
 
-/** `{ id: { on, strength } }` for the effects `allowed` lists; strength in 0~2, steps of 0.05. */
-const sanitizeEffects = (raw, allowed) => {
-  if (!raw || typeof raw !== 'object') return {};
-  const clean = {};
-  for (const id of allowed) {
-    const value = raw[id];
-    if (value === undefined || value === null) continue;
-    const entry = typeof value === 'object' ? value : { on: value };
-    const on = entry.on === true || entry.on === 'true' ? true : entry.on === false || entry.on === 'false' ? false : undefined;
-    if (on === undefined) continue;
-    const strength = Number(entry.strength);
-    clean[id] = Number.isFinite(strength)
-      ? { on, strength: Math.round(Math.min(2, Math.max(0, strength)) * 20) / 20 }
-      : { on };
-  }
-  return clean;
-};
-
-/** One line per effect for the prompt. */
-const effectSpecLines = (ids) => ids
-  .filter((id) => BEAT_EFFECTS[id])
-  .map((id) => `- ${id}（${BEAT_EFFECTS[id].zh}，跟${BEAT_EFFECTS[id].source === 'drums' ? '鼓声' : '节拍'}）：${BEAT_EFFECTS[id].effect}`);
-
-/** `handleSetSonnetTuning` -> `sonnetTuning`, the store field the setter writes. */
-const tuningKeyOf = (mode) => {
-  const match = /^handleSet([A-Za-z]+)Tuning$/.exec(String(MODE_PARAMS[mode]?.setter ?? ''));
-  if (!match) return null;
-  return `${match[1].charAt(0).toLowerCase()}${match[1].slice(1)}Tuning`;
-};
+const buildDynamicSchema = (modeInfo) => ({
+  tuning: modeInfo?.tuning && typeof modeInfo.tuning === 'object' ? modeInfo.tuning : {},
+  beatEffects: Array.isArray(modeInfo?.beatEffects) ? modeInfo.beatEffects : [],
+});
 
 const gatesFor = (mode, key) => {
   const raw = PARAM_GATES[mode]?.[key];
@@ -331,7 +315,6 @@ const gatesFor = (mode, key) => {
   return Array.isArray(raw) ? raw : [raw];
 };
 
-/* No tuning read means the gate cannot be proven closed, so nothing is claimed. */
 const gateSatisfied = (tuning, gate) => {
   if (!tuning) return true;
   const value = tuning[gate.key];
@@ -339,89 +322,219 @@ const gateSatisfied = (tuning, gate) => {
   return value === gate.mustBe;
 };
 
-/* Asking for less (a switch off, an amount of zero) works with the gate closed. */
 const isInertValue = (param, value) => {
   if (!param) return false;
-  if (param.kind === 'boolean') return value === false;
-  if (param.kind === 'number') return value === 0;
+  const kind = param.type ?? param.kind;
+  if (kind === 'boolean') return value === false;
+  if (kind === 'number') return value === 0;
   return false;
 };
 
-const normalizeParam = (param, value) => {
-  if (param.kind === 'boolean') {
+const staticSchemaOf = (mode, filterKeys = null) => {
+  const params = MODE_PARAMS[mode]?.params;
+  if (!params) return {};
+  const schema = {};
+  for (const [key, def] of Object.entries(params)) {
+    if (filterKeys && !filterKeys.includes(key)) continue;
+    if (def.kind === 'boolean') schema[key] = { type: 'boolean', defaultValue: false };
+    else if (def.kind === 'select') schema[key] = { type: 'choice', options: def.options ?? [], defaultValue: def.options?.[0] ?? '' };
+    else if (def.kind === 'number') schema[key] = { type: 'number', min: def.min, max: def.max, step: null, defaultValue: def.min };
+  }
+  return schema;
+};
+
+const normalizeDynamicValue = (info, value) => {
+  if (!info) return undefined;
+  const type = info.type ?? info.kind;
+  if (type === 'boolean') {
     if (typeof value === 'boolean') return value;
     if (value === 'true') return true;
     if (value === 'false') return false;
     return undefined;
   }
-  if (param.kind === 'select') {
-    const options = param.options ?? [];
+  if (type === 'choice' || type === 'select') {
+    const options = info.options ?? [];
     if (options.includes(value)) return value;
     const asNumber = Number(value);
     return Number.isFinite(asNumber) && options.includes(asNumber) ? asNumber : undefined;
   }
-  const numeric = Number(value);
-  if (!Number.isFinite(numeric)) return undefined;
-  return Math.round(Math.min(param.max, Math.max(param.min, numeric)) * 1000) / 1000;
+  if (type === 'number') {
+    const numeric = Number(value);
+    if (!Number.isFinite(numeric)) return undefined;
+    let clamped = Math.min(info.max, Math.max(info.min, numeric));
+    if (typeof info.step === 'number' && info.step > 0) {
+      const steps = Math.round((clamped - info.min) / info.step);
+      clamped = Math.min(info.max, Math.max(info.min, info.min + steps * info.step));
+    }
+    return Math.round(clamped * 10000) / 10000;
+  }
+  return undefined;
 };
 
-/** Whitelisted and clamped: unknown keys are dropped, numbers are pulled into range. */
-const sanitizeParams = (mode, raw) => {
-  const spec = MODE_PARAMS[mode];
-  if (!spec || !raw || typeof raw !== 'object') return {};
+/**
+ * Sanitizes raw parameter values against `hostTuningSchema` (or static fallback
+ * when `hostTuningSchema` is omitted). Empty `{}` schema (third-party mods) yields `{}`.
+ */
+const sanitizeParams = (mode, rawParams, hostTuningSchema = undefined) => {
+  if (!rawParams || typeof rawParams !== 'object') return {};
+  const schema = hostTuningSchema !== undefined ? hostTuningSchema : staticSchemaOf(mode);
+  if (!schema || typeof schema !== 'object' || Object.keys(schema).length === 0) return {};
   const clean = {};
-  for (const [key, value] of Object.entries(raw)) {
-    const param = spec.params[key];
-    if (!param) continue;
-    const normalized = normalizeParam(param, value);
+  for (const [key, value] of Object.entries(rawParams)) {
+    const info = schema[key];
+    if (!info) continue;
+    const normalized = normalizeDynamicValue(info, value);
     if (normalized !== undefined) clean[key] = normalized;
+  }
+  for (const [key, value] of Object.entries({ ...clean })) {
+    if (isInertValue(schema[key], value)) continue;
+    for (const gate of gatesFor(mode, key)) {
+      if (Object.prototype.hasOwnProperty.call(clean, gate.key) && !gateSatisfied(clean, gate)) {
+        delete clean[key];
+        break;
+      }
+    }
   }
   return clean;
 };
 
-/** One line per mode for the prompt: `key(range)中文名[需 gate]`. */
-const paramSpecLine = (mode, keys = null) => {
-  const spec = MODE_PARAMS[mode];
-  if (!spec) return '';
-  return Object.entries(spec.params)
-    .filter(([key]) => !keys || keys.includes(key))
-    .map(([key, param]) => {
+const clampStrength = (value) => {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return undefined;
+  return Math.round(Math.min(2, Math.max(0, num)) * 20) / 20;
+};
+
+const parseBool = (value) => (value === true || value === 'true' ? true : value === false || value === 'false' ? false : undefined);
+
+/**
+ * Sanitizes beat effect patches against the host's `beatEffects` descriptors.
+ * Effects declaring non-empty `parts` only emit valid `{ on?, parts }` (no `strength`).
+ */
+const sanitizeEffects = (mode, rawEffects, hostBeatEffects = []) => {
+  // Bridge 2-arg legacy callers `(raw, allowedIds)` seamlessly.
+  const isLegacyCall = typeof mode !== 'string' && Array.isArray(rawEffects);
+  const raw = isLegacyCall ? mode : rawEffects;
+  const list = isLegacyCall ? rawEffects : hostBeatEffects;
+  if (!raw || typeof raw !== 'object' || !Array.isArray(list)) return {};
+
+  const clean = {};
+  for (const item of list) {
+    const info = typeof item === 'string' ? { id: item, parts: [] } : item;
+    if (!info?.id) continue;
+    const value = raw[info.id];
+    if (value === undefined || value === null) continue;
+    const entry = typeof value === 'object' ? value : { on: value };
+    const on = parseBool(entry.on);
+    const declaredParts = Array.isArray(info.parts) ? info.parts : [];
+
+    if (declaredParts.length > 0) {
+      const validKeys = new Set(declaredParts.map((part) => part.key));
+      const parts = {};
+      if (entry.parts && typeof entry.parts === 'object') {
+        for (const [partKey, partVal] of Object.entries(entry.parts)) {
+          if (!validKeys.has(partKey)) continue;
+          const clamped = clampStrength(partVal);
+          if (clamped !== undefined) parts[partKey] = clamped;
+        }
+      }
+      if (on === undefined && Object.keys(parts).length === 0) continue;
+      clean[info.id] = {
+        ...(on !== undefined ? { on } : {}),
+        ...(Object.keys(parts).length > 0 ? { parts } : {}),
+      };
+    } else {
+      if (on === undefined) continue;
+      const strength = clampStrength(entry.strength);
+      clean[info.id] = strength !== undefined ? { on, strength } : { on };
+    }
+  }
+  return clean;
+};
+
+/** One-line parameter schema description for LLM prompts, merging dynamic host bounds with static Chinese labels. */
+const paramSpecLine = (mode, hostTuningSchema = null) => {
+  const schema = hostTuningSchema && !Array.isArray(hostTuningSchema)
+    ? hostTuningSchema
+    : staticSchemaOf(mode, Array.isArray(hostTuningSchema) ? hostTuningSchema : null);
+  if (!schema || Object.keys(schema).length === 0) return '';
+  const staticParams = MODE_PARAMS[mode]?.params ?? {};
+
+  return Object.entries(schema)
+    .map(([key, info]) => {
+      const type = info.type ?? info.kind;
       let text;
-      if (param.kind === 'boolean') text = `${key}(true|false)`;
-      else if (param.kind === 'select') text = `${key}(${param.options.join('|')})`;
-      else text = `${key}(${param.min}~${param.max})`;
-      const gates = gatesFor(mode, key);
+      if (type === 'boolean') text = `${key}(true|false)`;
+      else if (type === 'choice' || type === 'select') text = `${key}(${(info.options ?? []).join('|')})`;
+      else text = `${key}(${info.min}~${info.max})`;
+      const gates = gatesFor(mode, key).filter((gate) => gate.key in schema || gate.key in staticParams);
       if (gates.length > 0) {
         text += `[需 ${gates.map((gate) => (gate.not !== undefined ? `${gate.key}≠${gate.not}` : `${gate.key}=${gate.mustBe}`)).join(' 且 ')}]`;
       }
       const effect = EFFECT_GATES[mode]?.[key];
       if (effect) text += `[需效果 ${effect} 开]`;
-      return `${text}${param.zh}`;
+      const zh = staticParams[key]?.zh ?? '';
+      return `${text}${zh}`;
     })
     .join('，');
 };
-return { MODE_PARAMS, PARAM_GATES, EFFECT_GATES, BEAT_EFFECTS, EFFECT_DEFAULT, sanitizeEffects, effectSpecLines, tuningKeyOf, gatesFor, gateSatisfied, isInertValue, sanitizeParams, paramSpecLine };
+
+const sourceLabelOf = (source) => {
+  if (source === 'drums') return '鼓声';
+  if (source === 'stems') return '鼓声与人声';
+  return '节拍';
+};
+
+/** Prompt lines describing a mode's beat effects (including `parts` sub-sliders when present). */
+const effectSpecLines = (mode, hostBeatEffects = []) => {
+  const isLegacyArray = Array.isArray(mode);
+  const list = isLegacyArray ? mode : (Array.isArray(hostBeatEffects) ? hostBeatEffects : []);
+  const lines = list
+    .map((item) => {
+      if (typeof item === 'string') {
+        const known = BEAT_EFFECTS[item];
+        if (!known) return isLegacyArray ? null : `- ${item}（跟节拍）`;
+        return `- ${item}（${known.zh}，跟${sourceLabelOf(known.source)}）：${known.effect}`;
+      }
+      if (!item?.id) return null;
+      const known = BEAT_EFFECTS[item.id];
+      const label = item.label || known?.zh || item.id;
+      const source = sourceLabelOf(item.source ?? known?.source);
+      const parts = Array.isArray(item.parts) && item.parts.length > 0
+        ? ` [分部 parts: ${item.parts.map((p) => `${p.key}(${p.label || p.key} 0~2)`).join(', ')}，只设 parts 不设 strength]`
+        : '';
+      const desc = known?.effect ? `：${known.effect}` : '';
+      return `- ${item.id}（${label}，跟${source}）${parts}${desc}`;
+    })
+    .filter(Boolean);
+  return isLegacyArray ? lines : lines.join('\n');
+};
+return { MODE_PARAMS, PARAM_GATES, EFFECT_GATES, BEAT_EFFECTS, EFFECT_DEFAULT, buildDynamicSchema, gatesFor, gateSatisfied, isInertValue, sanitizeParams, sanitizeEffects, paramSpecLine, effectSpecLines };
 })();
 
 // ---- src/host-adapter.mjs
 const __host_adapter = (() => {
-// The only file that touches the host's lyric display: the live mode list, and
-// reading and writing the lyric animation mode, its tuning and its 智能动感 beat
-// effects, all through Folium 1.8's public `folium.visualizer` (no internals).
-// Writes need `visualizer.mode` / `.tuning` / `.beatEffects`; the host limits
-// each kind to one counted write a second and 20 a minute, so the director
-// writes once per song and `restore` waits between modes.
+// Host adapter for Folium 2.x (backward-compatible with Folium >= 1.8).
+// Uses public `folium.visualizer` exclusively, passes dynamic `tuning` and `beatEffects` (with `parts`) schemas through, supports
+// Folium 2.1 `animationIntensity`, diffs every write to preserve rate-limit
+// budget, and records on-demand lazy snapshots before mutating any key.
 
-const { MODE_PARAMS, BEAT_EFFECTS, EFFECT_DEFAULT, gatesFor, gateSatisfied, isInertValue, sanitizeParams, sanitizeEffects } = __params;
+const { EFFECT_DEFAULT, gatesFor, gateSatisfied, isInertValue, sanitizeParams, sanitizeEffects } = __params;
 
 const WRITE_GAP_MS = 1100;
+const VALID_INTENSITIES = ['calm', 'normal', 'chaotic'];
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-const refusal = (result) => (result.reason === 'rate-limited' ? '写得太频繁，被 Folia 限流' : `Folia 没有接受（${result.reason}）`);
+const refusal = (result) => (result?.reason === 'rate-limited' ? '写得太频繁，被 Folia 限流' : `Folia 没有接受（${result?.reason ?? 'unknown'}）`);
+
+/** True when the host implements Folium >= 2.0 or 1.8+ and exposes `folium.visualizer`. */
+const isHostSupported = (folium) => {
+  const major = Number(folium?.host?.folium?.major ?? 0);
+  const minor = Number(folium?.host?.folium?.minor ?? 0);
+  return (major >= 2 || (major === 1 && minor >= 8)) && Boolean(folium?.visualizer);
+};
 
 const createHostAdapter = (folium) => {
-  /* Older hosts have no `folium.visualizer`; the export window throws on every call. */
-  const vis = () => ((folium.host?.folium?.minor ?? 0) >= 8 ? folium.visualizer ?? null : null);
+  const vis = () => (isHostSupported(folium) ? folium.visualizer : null);
   const read = (fn, fallback) => {
     try {
       const v = vis();
@@ -432,52 +545,63 @@ const createHostAdapter = (folium) => {
   };
 
   const available = () => Boolean(vis());
+  const capabilities = () => {
+    const v = vis();
+    return {
+      animationIntensity: typeof v?.getAnimationIntensity === 'function' && typeof v?.setAnimationIntensity === 'function',
+      pickFile: typeof folium?.ui?.pickFile === 'function',
+      analysis: typeof folium?.analysis?.getBeats === 'function',
+    };
+  };
+
   const modeInfos = () => read((v) => v.listModes(), []);
   const infoOf = (mode) => modeInfos().find((info) => info.id === mode) ?? null;
 
-  /** Builtin modes plus any a mod contributed, in the order of the mode picker. */
-  const listModes = () => modeInfos().map((info) => ({ id: info.id, label: info.label || info.id }));
-  const currentMode = () => read((v) => v.getMode(), null);
-  const readTuning = (mode) => read((v) => v.getTuning(mode), null);
+  /** Live builtin + mod modes in picker order, with dynamic tuning and beatEffects schemas. */
+  const listModes = () => modeInfos().map((info) => ({
+    id: info.id,
+    label: info.label || info.id,
+    kind: info.kind ?? (String(info.id).startsWith('mod:') ? 'mod' : 'builtin'),
+    tuning: info.tuning ?? {},
+    beatEffects: info.beatEffects ?? [],
+  }));
+
+  const getMode = () => read((v) => v.getMode(), null);
+  const getParams = (mode) => read((v) => v.getTuning(mode), null);
 
   const setMode = (mode) => {
     const v = vis();
-    if (!v) throw new Error('需要 Folia 的 Folium 1.8（folium.visualizer）');
+    if (!v) throw new Error('需要 Folia 0.8.0+（Folium 2 / 1.8+）的 folium.visualizer');
     if (v.getMode() === mode) return false;
     const result = v.setMode(mode);
     if (!result.ok) throw new Error(`切换模式失败：${refusal(result)}`);
     return true;
   };
 
-  /* Only keys the host lets mods write, in the type it expects: a wrong type or
-   * an unlisted choice makes it refuse the whole write. */
-  const fitToHost = (mode, patch) => {
-    const keys = infoOf(mode)?.tuning ?? {};
-    return Object.fromEntries(Object.entries(patch).filter(([key, value]) => {
-      const info = keys[key];
+  const fitToHost = (schema, patch) => Object.fromEntries(
+    Object.entries(patch ?? {}).filter(([key, value]) => {
+      const info = schema?.[key];
       if (info?.type === 'number') return typeof value === 'number' && Number.isFinite(value);
       if (info?.type === 'boolean') return typeof value === 'boolean';
-      if (info?.type === 'choice') return info.options.includes(value);
+      if (info?.type === 'choice') return Array.isArray(info.options) && info.options.includes(value);
       return false;
-    }));
-  };
+    }),
+  );
 
-  /**
-   * Writes a sanitized patch for `mode`, opening the switch a value depends on
-   * (M0: a value behind a closed switch changes nothing on screen). A switch the
-   * patch itself sets to the blocking value wins, and the gated value is left
-   * out. Returns what the host kept (clamped, on its steps) and notes.
-   */
   const setParams = (mode, rawParams) => {
     const v = vis();
-    const spec = MODE_PARAMS[mode];
-    if (!v || !spec) return { written: {}, notes: [] };
-    const patch = sanitizeParams(mode, rawParams);
-    const current = readTuning(mode);
+    const info = infoOf(mode);
+    const schema = info?.tuning ?? {};
+    if (!v || Object.keys(schema).length === 0) return { written: {}, notes: [] };
+
+    const patch = sanitizeParams(mode, rawParams, schema);
+    const current = getParams(mode);
     const notes = [];
+
     for (const [key, value] of Object.entries({ ...patch })) {
-      if (isInertValue(spec.params[key], value)) continue;
+      if (isInertValue(schema[key], value)) continue;
       for (const gate of gatesFor(mode, key)) {
+        if (!(gate.key in schema)) continue;
         const merged = { ...(current ?? {}), ...patch };
         if (gateSatisfied(merged, gate)) continue;
         if (Object.prototype.hasOwnProperty.call(patch, gate.key)) {
@@ -489,166 +613,377 @@ const createHostAdapter = (folium) => {
         notes.push(`${key} 需要 ${gate.key}，已一并打开`);
       }
     }
-    const fitted = fitToHost(mode, patch);
-    for (const key of Object.keys(patch)) if (!(key in fitted)) notes.push(`${key} 不在 Folia 开放给模组的参数里，跳过`);
-    if (Object.keys(fitted).length === 0) return { written: {}, notes };
-    const result = v.setTuning(mode, fitted);
+
+    const fitted = fitToHost(schema, patch);
+    for (const key of Object.keys(patch)) {
+      if (!(key in fitted)) notes.push(`${key} 不在 Folia 开放给模组的参数里，跳过`);
+    }
+    const diffed = Object.fromEntries(
+      Object.entries(fitted).filter(([key, value]) => !current || current[key] !== value),
+    );
+    if (Object.keys(diffed).length === 0) return { written: {}, notes };
+
+    const result = v.setTuning(mode, diffed);
     if (!result.ok) return { written: {}, notes: [...notes, `参数没写进去：${refusal(result)}`] };
     const written = {};
-    for (const key of Object.keys(fitted)) if (key in result.tuning) written[key] = result.tuning[key];
+    for (const key of Object.keys(diffed)) {
+      if (key in (result.tuning ?? {})) written[key] = result.tuning[key];
+    }
     return { written, notes };
   };
 
-  // ------------------------------------------------------------ 智能动感
+  // ------------------------------------------------------------ beat effects
 
-  const beatState = () => read((v) => v.getBeatEffects(), null);
+  const getBeatEffects = () => read((v) => v.getBeatEffects(), null);
+  const beatMode = () => getBeatEffects()?.smartBeat ?? null;
 
-  /** 'off' | 'cached' | 'on', or null when this Folia has no public 智能动感. */
-  const beatMode = () => beatState()?.smartBeat ?? null;
+  /** Dynamic beatEffect descriptors declared by `mode` on the host. */
+  const listBeatEffects = (mode) => infoOf(mode)?.beatEffects ?? [];
 
-  /** Ids of the beat effects `mode` offers and we can describe. */
-  const listBeatEffects = (mode) => (infoOf(mode)?.beatEffects ?? []).map((effect) => effect.id).filter((id) => BEAT_EFFECTS[id]);
+  const effectInfoOf = (id) => {
+    for (const info of modeInfos()) {
+      const hit = (info.beatEffects ?? []).find((effect) => effect.id === id);
+      if (hit) return hit;
+    }
+    return null;
+  };
 
   const effectState = (id) => {
-    const effect = beatState()?.effects.find((item) => item.id === id);
+    const effect = getBeatEffects()?.effects?.find((item) => item.id === id);
+    const declaredParts = effectInfoOf(id)?.parts ?? [];
+    const hasParts = declaredParts.length > 0 || Object.keys(effect?.parts ?? {}).length > 0;
+    if (hasParts) {
+      const parts = {};
+      for (const part of declaredParts) parts[part.key] = 1;
+      for (const [partKey, partVal] of Object.entries(effect?.parts ?? {})) {
+        if (declaredParts.length === 0 || declaredParts.some((p) => p.key === partKey)) parts[partKey] = partVal;
+      }
+      return { on: effect?.on ?? EFFECT_DEFAULT.on, parts };
+    }
     return { on: effect?.on ?? EFFECT_DEFAULT.on, strength: effect?.strength ?? EFFECT_DEFAULT.strength };
   };
 
-  /* An effect toggled mid-song rebuilds the scene (凝彩 clears its shots), so
-   * this goes out with the mode switch, at the same safe moment. */
-  const setEffects = (mode, rawEffects) => {
+  const partsDiffer = (nowParts = {}, nextParts = {}) => (
+    Object.entries(nextParts).some(([key, val]) => nowParts[key] !== val)
+  );
+
+  const setBeatEffects = (mode, rawEffects) => {
     const v = vis();
     if (!v) return {};
+    const descriptors = listBeatEffects(mode);
+    const cleaned = sanitizeEffects(mode, rawEffects, descriptors);
     const patch = {};
-    for (const [id, value] of Object.entries(sanitizeEffects(rawEffects, listBeatEffects(mode)))) {
+
+    for (const [id, value] of Object.entries(cleaned)) {
       const now = effectState(id);
-      const next = { on: value.on, strength: value.strength ?? now.strength };
-      if (next.on !== now.on || next.strength !== now.strength) patch[id] = next;
+      const nextOn = value.on ?? now.on;
+      if (now.parts) {
+        const nextParts = value.parts ?? {};
+        const changedParts = partsDiffer(now.parts, nextParts);
+        if (nextOn !== now.on || changedParts) {
+          patch[id] = {
+            on: nextOn,
+            ...(Object.keys(nextParts).length > 0 ? { parts: nextParts } : {}),
+          };
+        }
+      } else {
+        const nextStrength = value.strength ?? now.strength;
+        if (nextOn !== now.on || nextStrength !== now.strength) {
+          patch[id] = { on: nextOn, strength: nextStrength };
+        }
+      }
     }
+
     if (Object.keys(patch).length === 0) return {};
     const result = v.setBeatEffects(patch);
     if (!result.ok) return {};
-    return Object.fromEntries(result.state.effects.filter((effect) => patch[effect.id]).map((effect) => [effect.id, { on: effect.on, strength: effect.strength }]));
+
+    const out = {};
+    for (const effect of result.state?.effects ?? []) {
+      if (!patch[effect.id]) continue;
+      if (patch[effect.id].parts || Object.keys(effect.parts ?? {}).length > 0) {
+        out[effect.id] = { on: effect.on, parts: { ...(effect.parts ?? {}) } };
+      } else {
+        out[effect.id] = { on: effect.on, strength: effect.strength };
+      }
+    }
+    return out;
   };
 
-  // ------------------------------------------------------------ restore
+  // ------------------------------------------------------------ animationIntensity
 
-  /** Mode, every tuning we may touch and the beat effects, for "restore what I had". */
+  const getAnimationIntensity = () => {
+    if (!capabilities().animationIntensity) return 'normal';
+    const value = read((v) => v.getAnimationIntensity(), 'normal');
+    return VALID_INTENSITIES.includes(value) ? value : 'normal';
+  };
+
+  const setAnimationIntensity = (value) => {
+    if (!VALID_INTENSITIES.includes(value) || !capabilities().animationIntensity) return false;
+    const v = vis();
+    if (!v || getAnimationIntensity() === value) return false;
+    try {
+      const result = v.setAnimationIntensity(value);
+      if (!result.ok) return false;
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  // ------------------------------------------------------------ lazy snapshot & restore
+
+  /** Captures only the keys about to be modified for the first time, keeping storage tiny. */
+  const ensureLazySnapshot = async (store, { mode = false, initialMode = null, tuningMode = null, fxIds = [], intensity = false } = {}) => {
+    if (!vis() || !store) return null;
+    const existing = await store.get('snapshot');
+    const snap = {
+      v: 2,
+      ...(existing ?? {}),
+      tunings: { ...(existing?.tunings ?? {}) },
+      effects: { ...(existing?.effects ?? {}) },
+    };
+    let dirty = false;
+
+    if (mode && snap.mode === undefined) {
+      const cur = initialMode ?? getMode();
+      if (cur) {
+        snap.mode = cur;
+        dirty = true;
+      }
+    }
+    if (intensity && snap.intensity === undefined && capabilities().animationIntensity) {
+      snap.intensity = getAnimationIntensity();
+      dirty = true;
+    }
+    if (tuningMode && !(tuningMode in snap.tunings)) {
+      const info = infoOf(tuningMode);
+      if (info && Object.keys(info.tuning ?? {}).length > 0) {
+        const curTuning = getParams(tuningMode);
+        if (curTuning) {
+          snap.tunings[tuningMode] = { ...curTuning };
+          dirty = true;
+        }
+      }
+    }
+    for (const id of fxIds ?? []) {
+      if (id && !(id in snap.effects)) {
+        snap.effects[id] = effectState(id);
+        dirty = true;
+      }
+    }
+
+    if (dirty) await store.set('snapshot', snap);
+    return snap;
+  };
+
+  /** Full snapshot fallback (only touches currently active mode + any non-empty beatEffects if needed). */
   const snapshot = () => {
     if (!vis()) return null;
+    const curMode = getMode();
     const tunings = {};
-    for (const info of modeInfos()) {
-      if (MODE_PARAMS[info.id] && Object.keys(info.tuning ?? {}).length > 0) tunings[info.id] = readTuning(info.id);
+    if (curMode && Object.keys(infoOf(curMode)?.tuning ?? {}).length > 0) {
+      const curTuning = getParams(curMode);
+      if (curTuning) tunings[curMode] = { ...curTuning };
     }
-    const effects = Object.fromEntries((beatState()?.effects ?? [])
-      .filter((effect) => BEAT_EFFECTS[effect.id])
-      .map((effect) => [effect.id, { on: effect.on, strength: effect.strength }]));
-    return { mode: currentMode(), tunings, effects };
+    return {
+      v: 2,
+      mode: curMode,
+      ...(capabilities().animationIntensity ? { intensity: getAnimationIntensity() } : {}),
+      tunings,
+      effects: {},
+    };
   };
 
-  /* One counted write a second per kind: modes are put back one at a time. */
   const restore = async (saved) => {
     const v = vis();
     if (!saved || !v) return false;
-    for (const [mode, tuning] of Object.entries(saved.tunings ?? {})) {
-      const now = readTuning(mode);
+
+    let tuningWrites = 0;
+    for (const [mode, savedTuning] of Object.entries(saved.tunings ?? {})) {
+      const info = infoOf(mode);
+      if (!info || Object.keys(info.tuning ?? {}).length === 0) continue;
+      const now = getParams(mode);
       if (!now) continue;
-      const patch = fitToHost(mode, Object.fromEntries(Object.entries(tuning ?? {}).filter(([key, value]) => now[key] !== value)));
+      const diff = Object.fromEntries(
+        Object.entries(savedTuning ?? {}).filter(([key, value]) => now[key] !== value),
+      );
+      const patch = fitToHost(info.tuning, diff);
       if (Object.keys(patch).length === 0) continue;
+      if (tuningWrites > 0) await sleep(WRITE_GAP_MS);
       v.setTuning(mode, patch);
-      await sleep(WRITE_GAP_MS);
+      tuningWrites += 1;
     }
-    const effects = Object.fromEntries(Object.entries(saved.effects ?? {}).filter(([id, value]) => {
+
+    const effectsPatch = {};
+    for (const [id, savedFx] of Object.entries(saved.effects ?? {})) {
+      if (!savedFx) continue;
       const now = effectState(id);
-      return now.on !== value.on || now.strength !== value.strength;
-    }));
-    if (Object.keys(effects).length > 0) v.setBeatEffects(effects);
-    if (saved.mode && infoOf(saved.mode)) setMode(saved.mode);
+      if (savedFx.parts) {
+        if (now.on !== savedFx.on || partsDiffer(now.parts ?? {}, savedFx.parts)) {
+          effectsPatch[id] = { on: savedFx.on, parts: { ...savedFx.parts } };
+        }
+      } else if (now.on !== savedFx.on || now.strength !== savedFx.strength) {
+        effectsPatch[id] = { on: savedFx.on, strength: savedFx.strength };
+      }
+    }
+    if (Object.keys(effectsPatch).length > 0) v.setBeatEffects(effectsPatch);
+
+    if (saved.intensity && capabilities().animationIntensity) {
+      setAnimationIntensity(saved.intensity);
+    }
+    if (saved.mode && infoOf(saved.mode)) {
+      setMode(saved.mode);
+    }
     return true;
   };
 
-  /** True when `mode` is on and every value in `params` and `effects` (if given) is already set. */
-  const shows = (mode, params, effects) => {
-    if (currentMode() !== mode) return false;
-    const fx = sanitizeEffects(effects ?? {}, listBeatEffects(mode));
+  const shows = (mode, params, effects, intensity = null) => {
+    if (getMode() !== mode) return false;
+    if (intensity && capabilities().animationIntensity && getAnimationIntensity() !== intensity) return false;
+    const descriptors = listBeatEffects(mode);
+    const fx = sanitizeEffects(mode, effects ?? {}, descriptors);
     const fxShown = Object.entries(fx).every(([id, value]) => {
       const now = effectState(id);
-      return now.on === value.on && (value.strength === undefined || now.strength === value.strength);
+      if (value.on !== undefined && now.on !== value.on) return false;
+      if (now.parts) return !partsDiffer(now.parts, value.parts ?? {});
+      return value.strength === undefined || now.strength === value.strength;
     });
     if (!fxShown) return false;
-    const clean = sanitizeParams(mode, params ?? {});
+    const schema = infoOf(mode)?.tuning ?? {};
+    const clean = sanitizeParams(mode, params ?? {}, schema);
     if (Object.keys(clean).length === 0) return true;
-    const tuning = readTuning(mode);
+    const tuning = getParams(mode);
     return Boolean(tuning) && Object.entries(clean).every(([key, value]) => tuning[key] === value);
   };
 
+  const onModeChanged = (cb) => folium?.events?.on?.('visualizer.modeChanged', ({ mode, origin }) => cb(mode, origin)) ?? (() => {});
+  const onAnimationIntensityChanged = (cb) => folium?.events?.on?.('visualizer.animationIntensityChanged', ({ intensity, origin }) => cb(intensity, origin)) ?? (() => {});
+
   return {
     available,
+    capabilities,
     shows,
+    infoOf,
     listModes,
-    currentMode,
-    readTuning,
+    getMode,
+    currentMode: getMode,
+    getParams,
+    readTuning: getParams,
     setMode,
     setParams,
     beatMode,
     listBeatEffects,
     effectState,
-    setEffects,
+    getBeatEffects,
+    setBeatEffects,
+    setEffects: setBeatEffects,
+    getAnimationIntensity,
+    setAnimationIntensity,
     snapshot,
+    ensureLazySnapshot,
     restore,
-    /** A `visualizer.*Changed` origin that is this mod's own write. */
-    isOwnWrite: (origin) => origin?.kind === 'mod' && origin.modId === folium.modId,
+    onModeChanged,
+    onAnimationIntensityChanged,
+    isOwnWrite: (origin) => origin?.kind === 'mod' && origin.modId === folium?.modId,
   };
 };
-return { createHostAdapter };
+return { isHostSupported, createHostAdapter };
 })();
 
 // ---- src/store.mjs
 const __store = (() => {
-// Per-song memory in the mod's data file (1 MB cap). Brief and decision are
-// kept apart so a decision can be redone without paying for the brief again.
+// Per-song memory and user preferences in the mod's 1 MB data file (`folium.storage`).
+// Enforces a 450-song LRU budget, strips redundant ranking arrays, stores compact
+// ~46B audio fingerprints, caps third-party AI mode profiles at 100, and runs
+// up to 3 rounds of 1/4 oldest-song eviction on storage quota errors while
+// keeping `taste`, `casting`, `snapshot`, `stats`, and `compat` intact.
 
 const SONG_PREFIX = 'song:';
 const INDEX_KEY = 'index';
-const MAX_SONGS = 600;
+const RECENT_KEY = 'recentModes';
+const LEGACY_RECENT_KEY = 'recent';
 const REASON_MAX = 60;
 
-/* The brief as stored: only what the prompts and the panel read back. */
-const compactBrief = (brief) => ({
-  summary: String(brief?.summary ?? '').slice(0, 80),
-  mood: (brief?.mood ?? []).slice(0, 4),
-  tags: (brief?.tags ?? []).slice(0, 6),
-  arc: String(brief?.arc ?? '').slice(0, 60),
-  contrast: String(brief?.contrast ?? '').slice(0, 60),
-  imagery: (brief?.imagery ?? []).slice(0, 4),
-  energy: brief?.energy ?? null,
-  visual: brief?.visual ?? null,
-  known: Boolean(brief?.known),
-  confidence: Number(brief?.confidence) || 0,
-});
+const MAX_SONGS = 450;
+const MAX_MODE_PROFILES = 100;
+const MAX_RECENT_MODES = 4;
 
-const createStore = (storage, log) => {
+const VALID_PACES = ['static', 'medium', 'dynamic'];
+const VALID_VALENCES = ['melancholic', 'neutral', 'upbeat'];
+const VALID_INTENSITIES = ['calm', 'normal', 'chaotic'];
+const VALID_STRATEGIES = ['balanced', 'builtin', 'mod'];
+
+const clamp01 = (val) => Math.min(1, Math.max(0, Number(val) || 0));
+const round2 = (val) => Math.round(clamp01(val) * 100) / 100;
+
+const compactBrief = (brief) => {
+  const out = {
+    summary: String(brief?.summary ?? '').slice(0, 80),
+    mood: Array.isArray(brief?.mood) ? brief.mood.slice(0, 4) : [],
+    tags: Array.isArray(brief?.tags) ? brief.tags.slice(0, 6) : [],
+    arc: String(brief?.arc ?? '').slice(0, 60),
+    contrast: String(brief?.contrast ?? '').slice(0, 60),
+    imagery: Array.isArray(brief?.imagery) ? brief.imagery.slice(0, 4) : [],
+    energy: brief?.energy ?? null,
+    visual: brief?.visual ?? null,
+    known: Boolean(brief?.known),
+    confidence: Number(brief?.confidence) || 0,
+  };
+  if (VALID_PACES.includes(brief?.pace)) out.pace = brief.pace;
+  if (VALID_VALENCES.includes(brief?.valence)) out.valence = brief.valence;
+  return out;
+};
+
+const compactAudio = (fp) => {
+  if (!fp || typeof fp !== 'object') return null;
+  const ph = ['s', 'm', 'd'].includes(fp.ph) ? fp.ph : 'm';
+  return {
+    e: round2(fp.e),
+    b: round2(fp.b),
+    d: round2(fp.d),
+    p: round2(fp.p),
+    ph,
+  };
+};
+
+const createStore = (storage, log = null) => {
   let index = null; // song keys, most recent first
 
   const loadIndex = async () => {
     if (index) return index;
     const stored = await storage.get(INDEX_KEY);
-    index = Array.isArray(stored) ? stored : [];
+    index = Array.isArray(stored) ? [...stored] : [];
     return index;
   };
 
-  /* A write past the 1 MB cap fails; drop the oldest third once and retry. */
+  /* Evicts oldest 1/4 song entries per round (up to 3 rounds) when hitting the 1 MB cap. */
   const safeSet = async (key, value) => {
-    try {
-      await storage.set(key, value);
-    } catch (error) {
-      log.warn('写入数据文件失败，清理最旧的三分之一记忆后重试', { message: String(error?.message ?? error) });
-      const keys = await loadIndex();
-      const drop = keys.splice(Math.floor((keys.length * 2) / 3));
-      await Promise.all(drop.map((songKey) => storage.delete(`${SONG_PREFIX}${songKey}`)));
-      await storage.set(INDEX_KEY, keys);
-      await storage.set(key, value);
+    let lastError = null;
+    for (let round = 0; round <= 3; round += 1) {
+      try {
+        if (value === null || value === undefined) {
+          if (typeof storage.delete === 'function') await storage.delete(key);
+          else await storage.set(key, null);
+        } else {
+          await storage.set(key, value);
+        }
+        return;
+      } catch (error) {
+        lastError = error;
+        if (round === 3) break;
+        const keys = await loadIndex();
+        if (keys.length === 0) break;
+        const dropCount = Math.max(1, Math.ceil(keys.length / 4));
+        const drop = keys.splice(keys.length - dropCount, dropCount);
+        log?.warn?.(`写入存储超限（第 ${round + 1} 轮），清理最旧 ${drop.length} 首歌曲记忆后重试`, {
+          message: String(error?.message ?? error),
+        });
+        await Promise.all(drop.map((songKey) => storage.delete?.(`${SONG_PREFIX}${songKey}`)));
+        await storage.set(INDEX_KEY, keys);
+      }
     }
+    throw lastError;
   };
 
   const touch = async (songKey) => {
@@ -657,75 +992,226 @@ const createStore = (storage, log) => {
     if (at !== -1) keys.splice(at, 1);
     keys.unshift(songKey);
     const evicted = keys.splice(MAX_SONGS);
-    await Promise.all(evicted.map((key) => storage.delete(`${SONG_PREFIX}${key}`)));
+    await Promise.all(evicted.map((key) => storage.delete?.(`${SONG_PREFIX}${key}`)));
     await safeSet(INDEX_KEY, keys);
   };
 
   const getSong = async (songKey) => (songKey ? (await storage.get(`${SONG_PREFIX}${songKey}`)) ?? null : null);
 
-  const putSong = async (songKey, patch) => {
+  const putSong = async (songKey, patch, { updateLru = true } = {}) => {
+    if (!songKey) return null;
     const entry = { ...((await getSong(songKey)) ?? {}), ...patch };
+    for (const [k, v] of Object.entries(entry)) {
+      if (v === undefined) delete entry[k];
+    }
     await safeSet(`${SONG_PREFIX}${songKey}`, entry);
-    await touch(songKey);
+    if (updateLru) await touch(songKey);
     return entry;
   };
 
-  return {
-    getSong,
-    saveBrief: (songKey, brief) => putSong(songKey, { b: compactBrief(brief), bAt: Date.now() }),
-    saveDecision: (songKey, decision) => putSong(songKey, {
+  const saveDecision = (songKey, decision) => {
+    const intensity = decision?.intensity ?? decision?.animationIntensity;
+    const altMode = typeof decision?.altMode === 'string' && decision.altMode && decision.altMode !== decision.mode
+      ? decision.altMode
+      : undefined;
+    const altParams = altMode && decision?.altParams && Object.keys(decision.altParams).length > 0
+      ? decision.altParams
+      : undefined;
+    return putSong(songKey, {
       d: {
         mode: decision.mode,
         params: decision.params ?? {},
         ...(decision.fx && Object.keys(decision.fx).length > 0 ? { fx: decision.fx } : {}),
+        ...(VALID_INTENSITIES.includes(intensity) ? { intensity } : {}),
+        ...(altMode ? { altMode } : {}),
+        ...(altParams ? { altParams } : {}),
         reason: String(decision.reason ?? '').slice(0, REASON_MAX),
         confidence: Number(decision.confidence) || 0,
-        top: decision.top ?? [],
-        at: Date.now(),
+        at: decision.at ?? Date.now(),
       },
-    }),
-    /* The user picked another mode while this song played: remembered as the
-     * song's choice from now on, and as feedback for M5. */
-    saveUserChoice: (songKey, mode, { params, fx } = {}) => putSong(songKey, {
-      u: {
-        mode,
-        ...(params && Object.keys(params).length > 0 ? { params } : {}),
-        ...(fx && Object.keys(fx).length > 0 ? { fx } : {}),
-        at: Date.now(),
-      },
-    }),
-    forgetDecision: async (songKey) => {
-      const entry = await getSong(songKey);
-      if (!entry) return;
-      delete entry.d;
-      delete entry.u;
-      await safeSet(`${SONG_PREFIX}${songKey}`, entry);
+    });
+  };
+
+  const saveUserChoice = (songKey, mode, { params, fx, intensity } = {}) => putSong(songKey, {
+    u: {
+      mode,
+      ...(params && Object.keys(params).length > 0 ? { params } : {}),
+      ...(fx && Object.keys(fx).length > 0 ? { fx } : {}),
+      ...(VALID_INTENSITIES.includes(intensity) ? { intensity } : {}),
+      at: Date.now(),
     },
-    count: async () => (await loadIndex()).length,
-    /** Song keys, most recent first. */
-    keys: async () => [...(await loadIndex())],
+  });
+
+  const saveAudio = async (songKey, audioFp) => {
+    const compact = compactAudio(audioFp);
+    if (!songKey || !compact) return null;
+    return putSong(songKey, { a: compact }, { updateLru: false });
+  };
+
+  const setLocked = async (songKey, locked) => {
+    if (!songKey) return null;
+    const existing = await getSong(songKey);
+    if (!existing && !locked) return null;
+    return putSong(songKey, { locked: locked ? true : undefined }, { updateLru: false });
+  };
+
+  const setRecalibrate = async (songKey, flag) => {
+    if (!songKey) return null;
+    const existing = await getSong(songKey);
+    if (!existing && !flag) return null;
+    return putSong(songKey, { recal: flag ? 1 : undefined }, { updateLru: false });
+  };
+
+  const forgetDecision = async (songKey) => {
+    const entry = await getSong(songKey);
+    if (!entry) return;
+    delete entry.d;
+    delete entry.u;
+    delete entry.locked;
+    delete entry.recal;
+    await safeSet(`${SONG_PREFIX}${songKey}`, entry);
+  };
+
+  const clearAllSongs = async () => {
+    const keys = await loadIndex();
+    await Promise.all(keys.map((songKey) => storage.delete?.(`${SONG_PREFIX}${songKey}`)));
+    index = [];
+    await safeSet(INDEX_KEY, []);
+  };
+
+  // ------------------------------------------------------------ casting & mode profiles
+
+  const getCasting = async () => {
+    const raw = await storage.get('casting');
+    const strategy = VALID_STRATEGIES.includes(raw?.strategy) ? raw.strategy : 'balanced';
+    const prefs = raw?.prefs && typeof raw.prefs === 'object' ? { ...raw.prefs } : {};
+    return { strategy, prefs };
+  };
+
+  const saveCasting = async (casting) => {
+    const normalized = {
+      strategy: VALID_STRATEGIES.includes(casting?.strategy) ? casting.strategy : 'balanced',
+      prefs: casting?.prefs && typeof casting.prefs === 'object' ? casting.prefs : {},
+    };
+    await safeSet('casting', normalized);
+    return normalized;
+  };
+
+  const getModeProfiles = async () => {
+    const raw = await storage.get('modeProfiles');
+    return raw && typeof raw === 'object' && !Array.isArray(raw) ? { ...raw } : {};
+  };
+
+  const saveModeProfiles = async (profiles) => {
+    const entries = Object.entries(profiles && typeof profiles === 'object' ? profiles : {});
+    if (entries.length > MAX_MODE_PROFILES) {
+      entries.sort((a, b) => (Number(b[1]?.at) || 0) - (Number(a[1]?.at) || 0));
+      entries.length = MAX_MODE_PROFILES;
+    }
+    const capped = Object.fromEntries(entries);
+    await safeSet('modeProfiles', capped);
+    return capped;
+  };
+
+  // ------------------------------------------------------------ recentModes, taste, snapshot, stats, compat
+
+  const getRecentModes = async () => {
+    const stored = await storage.get(RECENT_KEY);
+    if (Array.isArray(stored)) return stored.filter(Boolean).slice(0, MAX_RECENT_MODES);
+    const legacy = await storage.get(LEGACY_RECENT_KEY);
+    return Array.isArray(legacy) ? legacy.filter(Boolean).slice(0, MAX_RECENT_MODES) : [];
+  };
+
+  const pushRecentMode = async (modeId) => {
+    const cur = await getRecentModes();
+    if (!modeId) return cur;
+    const next = [modeId, ...cur.filter((id) => id !== modeId)].slice(0, MAX_RECENT_MODES);
+    await safeSet(RECENT_KEY, next);
+    return next;
+  };
+
+  const getTaste = async () => (await storage.get('taste')) ?? null;
+  const saveTaste = async (taste) => { await safeSet('taste', taste); return taste; };
+
+  const getSnapshot = async () => (await storage.get('snapshot')) ?? null;
+  const saveSnapshot = async (snap) => { await safeSet('snapshot', snap); return snap; };
+  const clearSnapshot = async () => { await safeSet('snapshot', null); };
+
+  const getStats = async () => ({
+    calls: 0,
+    input: 0,
+    output: 0,
+    cached: 0,
+    cost: 0,
+    ...((await storage.get('stats')) ?? {}),
+  });
+
+  const addStats = async (delta) => {
+    const cur = await getStats();
+    const next = {
+      calls: cur.calls + (Number(delta?.calls) || 0),
+      input: cur.input + (Number(delta?.input) || 0),
+      output: cur.output + (Number(delta?.output) || 0),
+      cached: cur.cached + (Number(delta?.cached) || 0),
+      cost: cur.cost + (Number(delta?.cost) || 0),
+    };
+    await safeSet('stats', next);
+    return next;
+  };
+
+  const getCompat = async (compatKey) => (await storage.get(compatKey)) ?? {};
+  const saveCompat = async (compatKey, compat) => { await safeSet(compatKey, compat); return compat; };
+
+  return {
     get: (key) => storage.get(key),
     set: (key, value) => safeSet(key, value),
+    getSong,
+    saveBrief: (songKey, brief) => putSong(songKey, { b: compactBrief(brief), bAt: Date.now() }),
+    saveDecision,
+    saveUserChoice,
+    forgetDecision,
+    saveAudio,
+    setLocked,
+    setRecalibrate,
+    getCasting,
+    saveCasting,
+    getModeProfiles,
+    saveModeProfiles,
+    getRecentModes,
+    pushRecentMode,
+    getTaste,
+    saveTaste,
+    getSnapshot,
+    saveSnapshot,
+    clearSnapshot,
+    getStats,
+    addStats,
+    getCompat,
+    saveCompat,
+    clearAllSongs,
+    count: async () => (await loadIndex()).length,
+    keys: async () => [...(await loadIndex())],
     compactBrief,
+    compactAudio,
   };
 };
-return { createStore };
+return { MAX_SONGS, MAX_MODE_PROFILES, MAX_RECENT_MODES, compactBrief, compactAudio, createStore };
 })();
 
 // ---- src/song-context.mjs
 const __song_context = (() => {
 // Turns a song and its lyric lines into what the brief prompt needs: cleaned
-// lines (credits removed), chorus marks (the source's own, plus repeated lines:
-// M0 found sources tag only part of the chorus), a compact text form, and a few
-// objective structure numbers that stand in for audio until M3.
+// lines (credits & pure-music placeholders removed), chorus marks, compact text,
+// objective structure numbers, and optional real-time/cached audio summary.
 
 const CREDIT_PATTERN = /^\s*(作词|作曲|编曲|词|曲|制作人|监制|出品|发行|混音|母带|录音|和声|和音|配唱|吉他|贝斯|鼓|键盘|弦乐|钢琴|企划|统筹|OP|SP|ISRC|Lyrics?|Lyricist|Composer|Compose[rd]?|Arrange[rd]?|Arrangement|Producer|Produced|Mix(?:ed|ing)?|Master(?:ed|ing)?)\s*(by)?\s*[:：]/i;
 const NOTICE_PATTERN = /(未经|著作权|版权所有|享有本翻译作品|TME|QQ音乐|网易云音乐|酷狗)/;
+const PURE_MUSIC_FALLBACK = /^\s*(纯音乐[，,\s]*请欣赏|此歌曲为没有填词的纯音乐[，,\s]*请您欣赏|instrumental)\s*$/i;
 
 const MAX_LINES_FULL = 120;
 const MAX_CHARS_PER_LINE = 80;
 
-/** Per-song key: `source:id`, or `title|artist` when there is no id (Folium's advice). */
+/** Per-song key: `source:id`, or `t:title|artist` when there is no id. */
 const songKeyOf = (song) => {
   if (!song) return null;
   if (song.id) return `${song.source ?? 'unknown'}:${song.id}`;
@@ -742,17 +1228,17 @@ const clock = (seconds) => {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 };
 
-const cleanLines = (lines) => (Array.isArray(lines) ? lines : [])
-  .filter((line) => {
-    const text = String(line?.fullText ?? '').trim();
-    return text && !CREDIT_PATTERN.test(text) && !NOTICE_PATTERN.test(text);
-  });
+const cleanLines = (lines, isPureMusicText = null) => {
+  const checkPure = typeof isPureMusicText === 'function'
+    ? (t) => Boolean(isPureMusicText(t)) || PURE_MUSIC_FALLBACK.test(t)
+    : (t) => PURE_MUSIC_FALLBACK.test(t);
+  return (Array.isArray(lines) ? lines : [])
+    .filter((line) => {
+      const text = String(line?.fullText ?? '').trim();
+      return text && !CREDIT_PATTERN.test(text) && !NOTICE_PATTERN.test(text) && !checkPure(text);
+    });
+};
 
-/**
- * Lines with a chorus mark: the source's `isChorus`, or a line whose text recurs
- * and sits in a run of at least two recurring lines (a lone repeated "oh" is not
- * a chorus).
- */
 const markChorus = (lines) => {
   const counts = new Map();
   for (const line of lines) {
@@ -766,7 +1252,6 @@ const markChorus = (lines) => {
   });
 };
 
-/** Objective structure numbers: how wordy, how repetitive, how long. */
 const structureOf = (marked, durationSeconds) => {
   const voiced = marked.filter(({ line }) => Number.isFinite(line.endTime) && line.endTime > line.startTime);
   const chars = voiced.reduce((sum, { line }) => sum + normalizeText(line.fullText).length, 0);
@@ -783,10 +1268,6 @@ const structureOf = (marked, durationSeconds) => {
   };
 };
 
-/**
- * `m:ss C 文本 / 翻译`, one line each. Over MAX_LINES_FULL lines, a chorus line
- * already shown twice is folded into a count instead of being repeated.
- */
 const lyricsText = (marked) => {
   const seen = new Map();
   const rows = [];
@@ -808,9 +1289,11 @@ const lyricsText = (marked) => {
   return rows.join('\n');
 };
 
-/** Everything the brief needs, from a song and its raw lines. */
-const buildSongContext = ({ song, lines, durationSeconds, theme }) => {
-  const marked = markChorus(cleanLines(lines));
+/** Everything the brief needs, from a song, raw lines, pure-music detector, and optional audio summary. */
+const buildSongContext = ({ song, lines, durationSeconds, theme, isPureMusicText = null, isPureMusic = false, audioSummary = '' }) => {
+  const forcedPure = isPureMusic === true || isPureMusicText === true;
+  const cleaned = forcedPure ? [] : cleanLines(lines, typeof isPureMusicText === 'function' ? isPureMusicText : null);
+  const marked = markChorus(cleaned);
   return {
     key: songKeyOf(song),
     title: song?.title ?? '',
@@ -819,7 +1302,8 @@ const buildSongContext = ({ song, lines, durationSeconds, theme }) => {
     structure: structureOf(marked, durationSeconds),
     lyrics: marked.length > 0 ? lyricsText(marked) : '',
     theme: theme?.description ? { name: theme.name ?? '', description: String(theme.description).slice(0, 200) } : null,
-    instrumental: marked.length === 0,
+    audioSummary: audioSummary ? String(audioSummary).trim() : '',
+    instrumental: forcedPure || marked.length === 0,
   };
 };
 return { songKeyOf, cleanLines, markChorus, structureOf, lyricsText, buildSongContext };
@@ -827,22 +1311,14 @@ return { songKeyOf, cleanLines, markChorus, structureOf, lyricsText, buildSongCo
 
 // ---- src/profiles.mjs
 const __profiles = (() => {
-// Mode profiles: what each builtin mode looks like, on the same five axes the
-// song brief scores, plus the tags it suits or clashes with and what its most
-// useful knobs do. `host` is Folia's own one-line description from its mode
-// picker (read in Folia 0.7.22); axes, tags and knob notes are first-draft
-// judgements to be tuned against the M2 evaluation set.
-//
-// Axes, each 0..1:
-//   motion   how much moves (camera, glyphs, transitions)
-//   density  how much text and decoration is on screen at once
-//   warmth   cold/technical (0) to warm/organic (1)
-//   space    flat poster (0) to deep 3D space (1)
-//   story    how strongly it reads as a narrative sequence of lines
+// Builtin mode profiles: all 20 official Folia 0.8.x builtin modes, scored on
+// the five visual axes (`motion`, `density`, `warmth`, `space`, `story`), energy
+// range, explicit dual-axis guardrail tags (`pace` & `valence`), genre/mood/theme
+// fit & avoid tags, concrete imagery keywords, and key tuning hints.
 
-const PROFILE_VERSION = 3;
+const PROFILE_VERSION = 4;
 
-/** The tag vocabulary the brief picks from; the ranker matches on these. */
+/** Controlled tag vocabulary shared by Step 1 briefs, mode profiles, and ranker. */
 const TAGS = [
   // genre
   '流行', '抒情', '民谣', '摇滚', '说唱', '电子', 'R&B', '爵士', '古风', '动漫', '管弦', '纯音乐',
@@ -858,6 +1334,8 @@ const PROFILES = {
     host: '单行大字居中，逐字旋转点亮，整行随呼吸轻浮',
     axes: { motion: 0.4, density: 0.2, warmth: 0.55, space: 0.25, story: 0.4 },
     energy: [0.25, 0.75],
+    pace: 'medium',
+    valence: 'neutral',
     fit: ['流行', '抒情', '温柔', '治愈', '青春'],
     avoid: ['说唱', '壮阔'],
     knobs: {
@@ -870,6 +1348,8 @@ const PROFILES = {
     host: '整句拆成单字散落画面，像脑海里浮起的碎片',
     axes: { motion: 0.6, density: 0.55, warmth: 0.5, space: 0.6, story: 0.3 },
     energy: [0.35, 0.9],
+    pace: 'medium',
+    valence: 'melancholic',
     fit: ['梦幻', '孤独', '电子', '独白', '伤感'],
     avoid: ['叙事', '对唱'],
     knobs: {
@@ -883,6 +1363,8 @@ const PROFILES = {
     host: '歌词沿引导线逐块错落下行，像一级级云中阶梯',
     axes: { motion: 0.4, density: 0.5, warmth: 0.5, space: 0.45, story: 0.75 },
     energy: [0.2, 0.65],
+    pace: 'medium',
+    valence: 'neutral',
     fit: ['民谣', '叙事', '温柔', '怀旧', '释然'],
     avoid: ['说唱', '愤怒', '电子'],
     knobs: {
@@ -896,6 +1378,8 @@ const PROFILES = {
     host: '满屏歌词层层堆叠，镜头追着当前句推移，虚实之间浮沉',
     axes: { motion: 0.5, density: 0.85, warmth: 0.6, space: 0.6, story: 0.65 },
     energy: [0.3, 0.8],
+    pace: 'medium',
+    valence: 'neutral',
     fit: ['说唱', '怀旧', '伤感', '城市', '夜晚', '独白'],
     avoid: ['纯音乐', '俏皮'],
     knobs: {
@@ -910,6 +1394,8 @@ const PROFILES = {
     host: '长句自动断行，随机斜体强调，像有人凑近低声说话',
     axes: { motion: 0.45, density: 0.4, warmth: 0.65, space: 0.3, story: 0.7 },
     energy: [0.2, 0.8],
+    pace: 'medium',
+    valence: 'melancholic',
     fit: ['独白', 'R&B', '说唱', '孤独', '伤感', '夜晚'],
     avoid: ['壮阔', '管弦', '庆祝'],
     knobs: {
@@ -923,6 +1409,8 @@ const PROFILES = {
     host: '歌词沿倾斜圆环轨道循环推进，大小对比拉开纵深',
     axes: { motion: 0.55, density: 0.45, warmth: 0.6, space: 0.75, story: 0.3 },
     energy: [0.3, 0.75],
+    pace: 'medium',
+    valence: 'neutral',
     fit: ['浪漫', '梦幻', '电子', '时间'],
     avoid: ['说唱', '愤怒'],
     knobs: {
@@ -936,6 +1424,8 @@ const PROFILES = {
     host: '海报式版面：左侧歌词轨、右侧肖像、底部频谱',
     axes: { motion: 0.2, density: 0.5, warmth: 0.6, space: 0.15, story: 0.5 },
     energy: [0.15, 0.6],
+    pace: 'static',
+    valence: 'neutral',
     fit: ['爵士', '民谣', '怀旧', '温柔', '抒情'],
     avoid: ['电子', '激昂', '科幻'],
     keywords: ['爵士', '酒', '咖啡', '老唱片', '旧照片', '画', '月亮'],
@@ -950,6 +1440,8 @@ const PROFILES = {
     host: '封面嵌进钟表盘，歌词沿弧线随摆锤一格格推过',
     axes: { motion: 0.35, density: 0.35, warmth: 0.45, space: 0.4, story: 0.55 },
     energy: [0.25, 0.65],
+    pace: 'medium',
+    valence: 'neutral',
     fit: ['时间', '怀旧', '离别', '释然'],
     avoid: ['俏皮', '愤怒'],
     keywords: ['时钟', '钟表', '十年', '时光', '倒数', '等待', '岁月'],
@@ -964,6 +1456,8 @@ const PROFILES = {
     host: '歌词化成聊天气泡左右往返，配头像与表情，像一场对唱',
     axes: { motion: 0.4, density: 0.55, warmth: 0.8, space: 0.15, story: 0.65 },
     energy: [0.3, 0.8],
+    pace: 'medium',
+    valence: 'upbeat',
     fit: ['对唱', '俏皮', '浪漫'],
     avoid: ['壮阔', '暗黑', '伤感', '管弦', '纯音乐'],
     keywords: ['对话', '聊天', '你问我答', '两人', '求婚'],
@@ -977,6 +1471,8 @@ const PROFILES = {
     host: '点阵化的文字在 3D 空间里穿行，镜头跟着歌词运镜',
     axes: { motion: 0.75, density: 0.5, warmth: 0.3, space: 0.95, story: 0.4 },
     energy: [0.4, 0.95],
+    pace: 'dynamic',
+    valence: 'neutral',
     fit: ['电子', '科幻', '梦幻', '壮阔'],
     avoid: ['民谣', '爵士', '古风'],
     keywords: ['宇宙', '星空', '星河', '光年', '太空', '行星', '未来', '数字', '赛博', '机械'],
@@ -992,6 +1488,8 @@ const PROFILES = {
     host: '短线、边框与镂空巨字轮番铺开，歌词像被排进一页页翻动的诗稿',
     axes: { motion: 0.8, density: 0.7, warmth: 0.5, space: 0.6, story: 0.75 },
     energy: [0.45, 1],
+    pace: 'dynamic',
+    valence: 'neutral',
     fit: ['摇滚', '动漫', '激昂'],
     avoid: ['纯音乐', '治愈'],
     knobs: {
@@ -1006,6 +1504,8 @@ const PROFILES = {
     host: '成片的色块与细密网点缓缓重组，歌词压过颜色时翻出反色',
     axes: { motion: 0.6, density: 0.65, warmth: 0.75, space: 0.3, story: 0.45 },
     energy: [0.35, 0.9],
+    pace: 'medium',
+    valence: 'upbeat',
     fit: ['流行', '俏皮', '城市', '夜晚', '青春'],
     avoid: ['暗黑', '孤独', '管弦'],
     knobs: {
@@ -1023,6 +1523,8 @@ const PROFILES = {
     host: '体积光穿过烟雾与浮尘，歌词像被光一点点照亮的刻字',
     axes: { motion: 0.45, density: 0.4, warmth: 0.55, space: 0.8, story: 0.5 },
     energy: [0.3, 0.9],
+    pace: 'medium',
+    valence: 'neutral',
     fit: ['壮阔', '管弦', '抒情', '释然', '治愈', '古风'],
     avoid: ['俏皮', '说唱'],
     keywords: ['光束', '微光', '烟雨', '雾', '尘埃', '神', '信仰', '黎明', '曙光', '天空'],
@@ -1038,20 +1540,101 @@ const PROFILES = {
     host: '花火烟花歌词 PV 可视化',
     axes: { motion: 0.7, density: 0.5, warmth: 0.8, space: 0.7, story: 0.4 },
     energy: [0.4, 0.95],
+    pace: 'dynamic',
+    valence: 'upbeat',
     fit: ['夏天', '庆祝'],
     avoid: ['暗黑', '愤怒', '孤独'],
     keywords: ['烟花', '烟火', '花火', '夏夜', '夏祭', '祭典', '流星'],
     knobs: {},
+  },
+  machi: {
+    name: '町景',
+    host: '微缩立体街景与移轴镜头推拉对焦，霓虹灯牌与雨夜街道交错',
+    axes: { motion: 0.55, density: 0.6, warmth: 0.65, space: 0.85, story: 0.7 },
+    energy: [0.25, 0.85],
+    pace: 'medium',
+    valence: 'neutral',
+    fit: ['城市', '夜晚', '流行', '怀旧', '动漫', 'R&B'],
+    avoid: ['古风', '管弦'],
+    keywords: ['街口', '路灯', '霓虹', '便利店', '电车', '晚风', '东京', '巷子'],
+    knobs: {
+      cameraIntensity: '移轴镜头推拉对焦的力度',
+      depthOfField: '微缩模型景深虚化强度',
+      themeColorMix: '街景灯光吸收专辑主题色的比例',
+    },
+  },
+  nebbia: {
+    name: '雾笺',
+    host: '在起雾的车窗玻璃上手写歌词，雨滴滑落、白雾慢慢吞没旧字迹',
+    axes: { motion: 0.22, density: 0.3, warmth: 0.55, space: 0.35, story: 0.8 },
+    energy: [0.1, 0.55],
+    pace: 'static',
+    valence: 'melancholic',
+    fit: ['伤感', '离别', '抒情', '孤独', '夜晚', '民谣'],
+    avoid: ['激昂', '庆祝', '俏皮', '说唱', '电子'],
+    keywords: ['车窗', '雨滴', '起雾', '末班车', '玻璃', '雨水', '告别'],
+    knobs: {
+      fogDensity: '车窗雾气浓度；越浓字迹消隐越深',
+      rainAmount: '车窗外雨滴滑落密度',
+      themeColorMix: '窗外夜色融入主题色的比例',
+    },
+  },
+  metaphor: {
+    name: '隐喻',
+    host: '液态融球、粗粝半调网点与胶片颗粒随重拍硬切，先锋实验视觉',
+    axes: { motion: 0.85, density: 0.72, warmth: 0.25, space: 0.55, story: 0.35 },
+    energy: [0.5, 1],
+    pace: 'dynamic',
+    valence: 'neutral',
+    fit: ['摇滚', '说唱', '电子', '暗黑', '愤怒', '激昂'],
+    avoid: ['温柔', '治愈', '民谣', '古风'],
+    keywords: ['撕裂', '迷幻', '荒诞', '霓虹', '失控', '反叛', '噪音'],
+    knobs: {
+      halftone: '半调网点粗糙感',
+      grain: '实验影像颗粒强度',
+      themeColorMix: '主题色混入比例',
+    },
+  },
+  tune: {
+    name: '调谐',
+    host: '上方轻快飘过歌词，下方地平线小角色随音乐走动与场景互动',
+    axes: { motion: 0.5, density: 0.45, warmth: 0.82, space: 0.35, story: 0.65 },
+    energy: [0.3, 0.82],
+    pace: 'medium',
+    valence: 'upbeat',
+    fit: ['俏皮', '治愈', '夏天', '青春', '流行', '动漫'],
+    avoid: ['暗黑', '愤怒', '伤感', '离别', '壮阔'],
+    keywords: ['散步', '晴天', '微风', '假日', '旅途', '单车', '阳光'],
+    knobs: {
+      themeColorMix: '天空与地平线吸收主题色的比例',
+    },
+  },
+  miro: {
+    name: '米偌',
+    host: '温润手写体落在肌理纸面，字迹泛起涟漪波纹，支持静谧雪夜氛围',
+    axes: { motion: 0.2, density: 0.28, warmth: 0.7, space: 0.2, story: 0.78 },
+    energy: [0.08, 0.55],
+    pace: 'static',
+    valence: 'melancholic',
+    fit: ['抒情', '温柔', '独白', '怀旧', '伤感', '治愈', '纯音乐'],
+    avoid: ['说唱', '电子', '激昂', '愤怒'],
+    keywords: ['信纸', '手写', '初雪', '雪夜', '日记', '纸页', '冬夜'],
+    knobs: {
+      snowNight: '开启雪夜飘雪氛围；冬日、思念或安静独白时打开',
+      rippleIntensity: '纸面波纹晕开的幅度',
+      themeColorMix: '纸墨色调混入主题色的比例',
+    },
   },
   still: {
     name: '静止',
     host: '歌词静止在画面中央，不做动画也不渲染背景，最省资源',
     axes: { motion: 0, density: 0.1, warmth: 0.5, space: 0.05, story: 0.2 },
     energy: [0, 0.2],
+    pace: 'static',
+    valence: 'neutral',
     fit: [],
     avoid: [],
     knobs: {},
-    // Never picked on fit alone: it is the "no animation" choice.
     penalty: 0.25,
   },
 };
@@ -1060,28 +1643,46 @@ return { PROFILE_VERSION, TAGS, PROFILES };
 
 // ---- src/prompts.mjs
 const __prompts = (() => {
-// Prompt templates. Fixed text comes first in every request so provider-side
-// prompt caching can hit it; what changes per song comes last.
+// Two-step prompt builders & response sanitizers.
+// Fixed system prompts come first to maximize provider-side prompt cache hits.
+// Step 1 produces a dual-axis song brief (`pace` + `valence`); Step 2 is fully
+// decoupled from static `PROFILES` (works for all 20 builtin modes + any third-party
+// mod) and emits primary `mode` + backup `altMode`/`altParams` + `animationIntensity`
+// in one call with strict hallucination guards.
 
 const { TAGS, PROFILES } = __profiles;
 const { paramSpecLine, effectSpecLines } = __params;
+
+const VALID_PACES = ['static', 'medium', 'dynamic'];
+const VALID_VALENCES = ['melancholic', 'neutral', 'upbeat'];
+const VALID_INTENSITIES = ['calm', 'normal', 'chaotic'];
+const VALID_TAGS = new Set(TAGS);
+
+const clamp01 = (val, fallback = 0.5) => {
+  const num = Number(val);
+  return Number.isFinite(num) ? Math.round(Math.min(1, Math.max(0, num)) * 100) / 100 : fallback;
+};
 
 // ---------------------------------------------------------------- step 1: brief
 
 const BRIEF_SYSTEM = [
   '你是音乐分析师，为一个歌词动画导演写“歌曲简报”。',
-  '你会收到歌曲信息、歌词的结构数据和带时间的完整歌词（C 表示副歌，V 表示其他段落），有时还有播放器为这首歌生成的主题描述。',
-  '如果你认识这首歌，请结合你对它的编曲、节奏和演唱的了解；不认识就只依据歌词和结构数据，不要编造。',
+  '你会收到歌曲信息、歌词的结构数据和带时间的完整歌词（C 表示副歌，V 表示其他段落），有时还有播放器主题描述和实测音频特征。',
+  '如果你认识这首歌，请结合你对它的编曲、BPM、鼓点和演唱的真实了解；不认识就依据歌词、结构数据和实测音频特征，不要编造。',
   '结构数据里 charsPerSecond 是演唱时每秒的字数：说唱通常在 6 以上，抒情慢歌通常在 3 以下。',
   '',
-  '请判断：整体情绪及其变化、叙事视角、核心意象、能量走势（哪里铺垫、哪里爆发、结尾怎么收）、适合的视觉气质。',
-  '特别注意旋律与歌词情绪是否矛盾（例如欢快的旋律配遗憾的歌词），这是重要的导演线索，写进 contrast。',
+  '请重点判定双轴护栏属性：',
+  '- pace（律动动静分档）："static"（极静慢歌/钢琴独白/极低鼓点）、"medium"（中速叙事/常规抒情流行）、"dynamic"（高能炸裂/快节奏摇滚电音说唱/强鼓点舞曲）。',
+  '- valence（情绪极性分档）："melancholic"（悲伤/暗郁/孤独/痛楚）、"neutral"（中性叙事/百搭/史诗/哲思）、"upbeat"（欢快/明亮/俏皮/庆典/甜美）。',
+  '特别注意分辨“丧词炸曲/反差快歌”（如悲伤歌词配高能快节奏编曲，像《夜に駆ける》）：此时 pace 必须按真实编曲标为 "dynamic"，并把词曲反差写进 contrast！',
   '',
   `tags 只能从这个列表里选 3~6 个：${TAGS.join('、')}`,
   '',
   '只输出一个 JSON 对象，不要任何其他文字：',
   '{',
   '  "summary": "不超过 60 字，这首歌给人的画面感",',
+  '  "pace": "static | medium | dynamic",',
+  '  "valence": "melancholic | neutral | upbeat",',
   '  "mood": ["2~4 个情绪词"],',
   '  "tags": ["从列表中选"],',
   '  "arc": "能量走势，一句话",',
@@ -1095,68 +1696,159 @@ const BRIEF_SYSTEM = [
   'visual 的含义：motion 画面运动量；density 同屏文字与装饰的多少；warmth 冷峻科技(0)到温暖有机(1)；space 平面海报(0)到纵深三维(1)；story 逐句叙事感的强弱。',
 ].join('\n');
 
-const buildBriefUser = (context) => {
+const buildBriefUser = (context, audioSummary = '') => {
   const lines = [
     `歌名：${context.title || '(未知)'}`,
     `歌手：${context.artist || '(未知)'}`,
     `专辑：${context.album || '(未知)'}`,
   ];
   if (context.theme) lines.push(`播放器主题：${context.theme.name}——${context.theme.description}`);
+  const audioLine = String(audioSummary || context.audioSummary || '').trim();
+  if (audioLine) lines.push(`实测音频特征：${audioLine}`);
   lines.push(`结构数据：${JSON.stringify(context.structure)}`);
   lines.push('', context.instrumental ? '（这首歌没有歌词，可能是纯音乐）' : `歌词：\n${context.lyrics}`);
   return lines.join('\n');
 };
 
+const buildBriefMessages = (songCtx, audioSummary = '') => [
+  { role: 'system', content: BRIEF_SYSTEM },
+  { role: 'user', content: buildBriefUser(songCtx, audioSummary) },
+];
+
+const parseBrief = (raw) => {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  return {
+    summary: String(src.summary ?? '').slice(0, 80),
+    ...(VALID_PACES.includes(src.pace) ? { pace: src.pace } : {}),
+    ...(VALID_VALENCES.includes(src.valence) ? { valence: src.valence } : {}),
+    mood: (Array.isArray(src.mood) ? src.mood : []).map((m) => String(m).trim()).filter(Boolean).slice(0, 4),
+    tags: (Array.isArray(src.tags) ? src.tags : []).filter((t) => VALID_TAGS.has(t)).slice(0, 6),
+    arc: String(src.arc ?? '').slice(0, 60),
+    contrast: String(src.contrast ?? '').slice(0, 60),
+    imagery: (Array.isArray(src.imagery) ? src.imagery : []).map((m) => String(m).trim()).filter(Boolean).slice(0, 4),
+    energy: {
+      overall: clamp01(src.energy?.overall, 0.5),
+      verse: clamp01(src.energy?.verse, 0.4),
+      chorus: clamp01(src.energy?.chorus, 0.6),
+    },
+    visual: {
+      motion: clamp01(src.visual?.motion, 0.5),
+      density: clamp01(src.visual?.density, 0.5),
+      warmth: clamp01(src.visual?.warmth, 0.5),
+      space: clamp01(src.visual?.space, 0.5),
+      story: clamp01(src.visual?.story, 0.5),
+    },
+    known: Boolean(src.known),
+    confidence: clamp01(src.confidence, 0.5),
+  };
+};
+
 // ---------------------------------------------------------------- step 2: decision
 
 const DECIDE_SYSTEM = [
-  '你是歌词动画导演。根据“歌曲简报”，从候选模式里为这首歌选一个歌词动画模式，并给出该模式的参数。',
-  '候选已按与简报的贴合程度排好序，并附有每个模式的画面描述、适合与不适合的歌、可调参数及其效果。',
+  '你是歌词动画导演。根据“歌曲简报”和实测听感线索，从候选模式中为这首歌选定 1 个主选模式（mode）和 1 个同气质备选模式（altMode，用于连播防撞车），并设定参数、鼓点效果与全局动效强度。',
   '',
   '规则：',
-  '1. 模式之间没有优劣，只有合适与否。先比较简报的情绪、意象和能量走势与各候选的画面描述，再决定；排序只是参考，你可以选排在后面的候选。',
-  '2. 只有当两个候选同样合适时，才优先选“最近没用过”的那个。',
-  '3. 只有候选都明显不合适时，才从“其他模式”里选。',
-  '4. params 只放你选的那个模式的参数，键名和范围必须来自给出的清单。只给 2~5 个你确信能让画面更贴合这首歌的参数。',
-  '5. 形如 key(…)[需 X=Y] 的参数只在开关 X=Y 时生效，要改它就把开关一起写进 params。',
-  '6. 如果给出了“这首歌上次的选择”，除非明显不合适，否则沿用；用户主动要求重新决策时不受此限。',
-  '7. 如果候选附有“鼓点效果”，为你选的模式的每个效果决定开关和强度(0~2，1 为默认)：节奏鲜明、鼓点清楚的歌打开，能量越高强度越大；安静、抒情、几乎没有鼓的歌关掉。没有附效果就不要输出 effects。',
-  '8. 形如 key(…)[需效果 X 开] 的参数只在效果 X 打开时生效。',
-  '9. 如果给出了“用户口味”，那是这位用户亲自做过的修改，比一般审美更重要：和例子气质相似的歌，优先用户改成或认可的模式，避开用户否掉的模式；气质不同的歌只作参考。',
-  '10. 如果给出了“这次要避开的模式”，不要选它。',
+  '1. 一歌一景、拒绝连撞：如果给出了“上一首刚用过的模式”，主选 mode 请主动避开它，优先从其他高贴合候选中挑选，让每首歌都有新鲜画面。',
+  '2. 动静与悲喜严丝合缝：高能动感歌曲必须选动态感匹配的舞台；悲伤克制歌曲严禁选欢快甜腻模式。',
+  '3. altMode（备选模式）必须从候选列表中选一个不同于 mode、但同样契合本首歌气质的第二选择；如果 altMode 是内置有参模式，顺带在 altParams 给 2~3 个贴合参数（第三方模组留空 {}）。',
+  '4. params 只放主选 mode 的合法参数（2~5 个）；第三方模组无需调参（params 填 {}）。形如 key(…)[需 X=Y] 的参数必须同时把开关 X=Y 写进 params。',
+  '5. 如果候选附有“鼓点效果”，在 "beatEffects"（兼容旧键名 "effects"）中决定开关和强度(0~2，1 为默认)；若标注了 [分部 parts: ...]，只输出 parts 映射（如 { "on": true, "parts": { "rain": 1.2 } }），不要填 strength；安静无鼓歌关掉。没有附效果则输出 {}。',
+  '6. animationIntensity（全局动效强度）只能是 "calm"（宁静克制，适合慢歌/悲歌/独白）、"normal"（自然均衡）、"chaotic"（狂热爆发，适合高能电音/摇滚/快节奏副歌）。',
+  '7. 如果给出了“用户口味”，那是用户亲自做过的修改，优先级高于通用审美；给出了“这次要避开的模式”则绝不可选它。',
   '',
   '只输出一个 JSON 对象，不要任何其他文字：',
-  '{ "mode": "模式 id", "params": { "键": 值 }, "effects": { "效果 id": { "on": true, "strength": 1 } }, "reason": "不超过 40 字，为什么这个模式贴合这首歌", "confidence": 0~1 }',
+  '{',
+  '  "mode": "主选模式 id",',
+  '  "params": { "键": 值 },',
+  '  "beatEffects": { "效果 id": { "on": true, "strength": 1 } },',
+  '  "animationIntensity": "calm | normal | chaotic",',
+  '  "altMode": "不同于 mode 的同气质备选模式 id",',
+  '  "altParams": { "键": 值 },',
+  '  "reason": "不超过 40 字大白话，为什么这个画面贴合这首歌",',
+  '  "confidence": 0~1',
+  '}',
 ].join('\n');
 
+const resolveCandidateProfile = (candidate) => {
+  if (candidate?.profile) return candidate.profile;
+  if (PROFILES[candidate?.id]) return { ...PROFILES[candidate.id], id: candidate.id, source: 'builtin' };
+  return {
+    id: candidate?.id ?? 'unknown',
+    name: candidate?.modeInfo?.label || candidate?.label || candidate?.id || '未知模式',
+    host: '第三方歌词动画模组',
+    fit: [],
+    avoid: [],
+    knobs: {},
+    source: 'unknown',
+  };
+};
+
 const profileBlock = (candidate, effects = []) => {
-  const profile = PROFILES[candidate.id];
-  const knobs = Object.entries(profile.knobs ?? {});
-  const spec = knobs.length > 0 ? paramSpecLine(candidate.id, knobs.map(([key]) => key)) : '';
+  const id = candidate.id;
+  const profile = resolveCandidateProfile(candidate);
+  const modeInfo = candidate.modeInfo ?? null;
+  const isMod = modeInfo ? modeInfo.kind === 'mod' : (!PROFILES[id] && String(id).startsWith('mod:'));
+  const hostTuning = modeInfo?.tuning;
+  const hasHostTuning = hostTuning && typeof hostTuning === 'object' && Object.keys(hostTuning).length > 0;
+  const staticKnobs = Object.entries(profile.knobs ?? {});
+
+  let spec = '';
+  if (hasHostTuning) {
+    spec = paramSpecLine(id, hostTuning);
+  } else if (!modeInfo && staticKnobs.length > 0) {
+    spec = paramSpecLine(id, staticKnobs.map(([key]) => key));
+  }
+
   const rows = [
-    `### ${candidate.id}（${profile.name}${typeof candidate.score === 'number' ? `，贴合度 ${candidate.score.toFixed(2)}` : ''}）`,
-    `画面：${profile.host}`,
-    `适合：${profile.fit.join('、') || '—'}；不适合：${profile.avoid.join('、') || '—'}`,
+    `### ${id}（${profile.name || modeInfo?.label || id}${typeof candidate.score === 'number' ? `，贴合度 ${candidate.score.toFixed(2)}` : ''}）`,
+    `画面：${profile.host || modeInfo?.label || id}`,
+    `适合：${(profile.fit ?? []).join('、') || '通用'}；不适合：${(profile.avoid ?? []).join('、') || '—'}`,
   ];
-  if (knobs.length > 0) {
+
+  if (spec) {
     rows.push(`可调参数：${spec}`);
-    rows.push(...knobs.map(([key, effect]) => `- ${key}：${effect}`));
+    const visibleKnobs = hasHostTuning ? staticKnobs.filter(([key]) => key in hostTuning) : staticKnobs;
+    rows.push(...visibleKnobs.map(([key, effect]) => `- ${key}：${effect}`));
+  } else if (isMod) {
+    rows.push('可调参数：第三方模组无需调参（params 留空 {}）');
   } else {
     rows.push('可调参数：无（只选模式即可）');
   }
-  if (effects.length > 0) rows.push('鼓点效果（智能动感）：', ...effectSpecLines(effects));
+
+  const fxList = Array.isArray(effects) && effects.length > 0
+    ? effects
+    : (Array.isArray(modeInfo?.beatEffects) ? modeInfo.beatEffects : []);
+  if (fxList.length > 0) {
+    const fxText = effectSpecLines(id, fxList);
+    if (fxText) rows.push('鼓点效果（智能动感）：', ...(Array.isArray(fxText) ? fxText : [fxText]));
+  }
   return rows.join('\n');
 };
 
-/**
- * `effects`: mode id -> beat effect ids, only when 智能动感 is on and the user lets the AI set it.
- * `taste`: { summary: string, examples: string[] } learnt from the user (M5); `avoid`: a mode just turned down.
- */
-const buildDecideUser = ({ brief, title, artist, candidates, others, previous, recentModes, userHint, effects = {}, taste = null, avoid = null }) => {
+const buildDecideUser = ({
+  brief,
+  title = '',
+  artist = '',
+  candidates = [],
+  others = [],
+  previous = null,
+  recentModes = [],
+  userHint = '',
+  effects = {},
+  taste = null,
+  avoid = null,
+  audioSummary = '',
+  guardRelaxed = 'none',
+}) => {
   const lines = [
     `歌曲：${title} - ${artist}`,
     `简报：${JSON.stringify(brief)}`,
   ];
+  if (audioSummary) lines.push(`实测音频特征：${audioSummary}`);
+  if (guardRelaxed && guardRelaxed !== 'none') {
+    lines.push(`选角提示：由于用户屏蔽了较多模式，已适度放宽${guardRelaxed === 'valence' ? '情绪' : '情绪与动静'}筛选，请在剩余候选中挑最稳妥的一项并如实说明。`);
+  }
   if (userHint) lines.push(`用户偏好：${userHint}`);
   if (taste && (taste.summary || taste.examples?.length)) {
     lines.push('用户口味（从用户过去的修改学到的）：');
@@ -1165,13 +1857,60 @@ const buildDecideUser = ({ brief, title, artist, candidates, others, previous, r
   }
   if (avoid) lines.push(`这次要避开的模式：${avoid}（用户刚说不合适）`);
   if (previous) lines.push(`这首歌上次的选择：${previous.mode}${previous.reason ? `（${previous.reason}）` : ''}`);
-  if (recentModes.length > 0) lines.push(`最近用过的模式（新→旧，只在平局时参考）：${recentModes.join('、')}`);
+  if (recentModes.length > 0) {
+    lines.push(`上一首刚用过的模式（优先避开防连撞）：${recentModes[0]}`);
+    if (recentModes.length > 1) lines.push(`最近用过的模式（新→旧）：${recentModes.join('、')}`);
+  }
   lines.push('', '候选模式：', ...candidates.map((candidate) => profileBlock(candidate, effects[candidate.id] ?? [])));
   if (others.length > 0) lines.push('', `其他模式：${others.map((mode) => `${mode.id}（${mode.label}）`).join('、')}`);
   return lines.join('\n');
 };
 
-// ---------------------------------------------------------------- after a manual switch: parameters only
+const buildDecideMessages = (brief, candidates, allOthers = [], opts = {}) => [
+  { role: 'system', content: DECIDE_SYSTEM },
+  {
+    role: 'user',
+    content: buildDecideUser({
+      brief,
+      candidates,
+      others: allOthers,
+      ...opts,
+    }),
+  },
+];
+
+const parseDecision = (raw, validModeSet = null) => {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const valid = validModeSet instanceof Set
+    ? validModeSet
+    : (Array.isArray(validModeSet) ? new Set(validModeSet) : null);
+  const checkMode = (id) => (typeof id === 'string' && id.trim() && (!valid || valid.size === 0 || valid.has(id)) ? id : null);
+
+  const mode = checkMode(src.mode);
+  const rawAlt = checkMode(src.altMode);
+  const altMode = rawAlt && rawAlt !== mode ? rawAlt : null;
+  const rawIntensity = src.animationIntensity ?? src.intensity;
+  const animationIntensity = VALID_INTENSITIES.includes(rawIntensity) ? rawIntensity : 'normal';
+  const params = src.params && typeof src.params === 'object' && !Array.isArray(src.params) ? src.params : {};
+  const altParams = altMode && src.altParams && typeof src.altParams === 'object' && !Array.isArray(src.altParams)
+    ? src.altParams
+    : {};
+  const rawFx = src.beatEffects ?? src.effects;
+  const beatEffects = rawFx && typeof rawFx === 'object' && !Array.isArray(rawFx) ? rawFx : {};
+
+  return {
+    mode,
+    params,
+    beatEffects,
+    animationIntensity,
+    altMode,
+    altParams,
+    reason: typeof src.reason === 'string' ? src.reason.trim().slice(0, 60) : '',
+    confidence: clamp01(src.confidence, 0.7),
+  };
+};
+
+// ---------------------------------------------------------------- manual switch tuning
 
 const TUNE_SYSTEM = [
   '你是歌词动画导演。用户已经亲自为这首歌选定了歌词动画模式，模式不能改；你只需要根据“歌曲简报”给出这个模式的参数，让画面更贴合这首歌。',
@@ -1179,34 +1918,48 @@ const TUNE_SYSTEM = [
   '规则：',
   '1. params 的键名和范围必须来自给出的清单。只给 2~5 个你确信能让画面更贴合这首歌的参数。',
   '2. 形如 key(…)[需 X=Y] 的参数只在开关 X=Y 时生效，要改它就把开关一起写进 params；形如 key(…)[需效果 X 开] 的参数只在效果 X 打开时生效。',
-  '3. 如果附有“鼓点效果”，为每个效果决定开关和强度(0~2，1 为默认)：节奏鲜明、鼓点清楚的歌打开，能量越高强度越大；安静、抒情、几乎没有鼓的歌关掉。没有附效果就不要输出 effects。',
+  '3. 如果附有“鼓点效果”，在 "beatEffects"（或 "effects"）里决定开关和强度(0~2，1 为默认)；带 [分部 parts] 的效果只填 parts 不填 strength；安静无鼓歌关掉。没有附效果就不要输出 effects。',
   '',
   '只输出一个 JSON 对象，不要任何其他文字：',
-  '{ "params": { "键": 值 }, "effects": { "效果 id": { "on": true, "strength": 1 } }, "reason": "不超过 30 字，这些参数为什么贴合这首歌" }',
+  '{ "params": { "键": 值 }, "beatEffects": { "效果 id": { "on": true, "strength": 1 } }, "reason": "不超过 30 字，这些参数为什么贴合这首歌" }',
 ].join('\n');
 
-/** The one mode the user chose, with its parameters and beat effects to fill in. */
-const buildTuneUser = ({ brief, title, artist, mode, effects = [], userHint }) => {
+const buildTuneUser = ({ brief, title = '', artist = '', mode, modeInfo = null, profile = null, effects = [], userHint = '', audioSummary = '' }) => {
   const lines = [
     `歌曲：${title} - ${artist}`,
     `简报：${JSON.stringify(brief)}`,
   ];
+  if (audioSummary) lines.push(`实测音频特征：${audioSummary}`);
   if (userHint) lines.push(`用户偏好：${userHint}`);
-  lines.push('', '用户选定的模式：', profileBlock({ id: mode }, effects));
+  const id = mode ?? modeInfo?.id;
+  lines.push('', '用户选定的模式：', profileBlock({ id, modeInfo, profile }, effects));
   return lines.join('\n');
 };
-return { BRIEF_SYSTEM, buildBriefUser, DECIDE_SYSTEM, buildDecideUser, TUNE_SYSTEM, buildTuneUser };
+
+const buildManualTuneMessages = (brief, modeInfo, profile, opts = {}) => [
+  { role: 'system', content: TUNE_SYSTEM },
+  {
+    role: 'user',
+    content: buildTuneUser({
+      brief,
+      mode: modeInfo?.id ?? profile?.id,
+      modeInfo,
+      profile,
+      ...opts,
+    }),
+  },
+];
+return { BRIEF_SYSTEM, buildBriefUser, buildBriefMessages, parseBrief, DECIDE_SYSTEM, buildDecideUser, buildDecideMessages, parseDecision, TUNE_SYSTEM, buildTuneUser, buildManualTuneMessages };
 })();
 
 // ---- src/ranker.mjs
 const __ranker = (() => {
-// Local scoring: brief × mode profiles -> ranked candidates, no AI call.
-// Score = axis closeness + tag matches + imagery keywords + energy fit
-//         - penalties, roughly 0..1.
-//
-// v2 (M2 baseline): `story` is weighted down because nearly every brief rates
-// it 0.8+, so it told modes apart by noise; imagery keywords were added for
-// modes defined by a concrete image (fireworks, the cosmos, light and fog...).
+// Local dual-axis guardrail & scoring engine (zero AI calls).
+// Filters candidates through pace (energy) × valence (mood) hard guardrails with
+// a safe two-step relaxation fallback (`strict` -> `valence` -> `both`) when user
+// bans exhaust the pool, then scores survivors on 5-axis closeness, tags, imagery
+// keywords, energy range, 4-slot recent cooldown penalties, taste bias, and
+// Casting Room preferences.
 
 const { PROFILES } = __profiles;
 
@@ -1219,335 +1972,1058 @@ const KEYWORD_CAP = 0.12;
 const DECISIVE_GAP = 0.08;
 const DECISIVE_CONFIDENCE = 0.7;
 
+const COOLDOWN_PENALTIES = [0.45, 0.22, 0.1, 0.04];
+const FAV_BOOST = 0.12;
+const STRATEGY_BOOST = 0.08;
+const RELAX_VALENCE_PENALTY = 0.15;
+const RELAX_ENERGY_PENALTY = 0.3;
+
+const VALID_PACES = ['static', 'medium', 'dynamic'];
+const VALID_VALENCES = ['melancholic', 'neutral', 'upbeat'];
+const MELANCHOLIC_TERMS = ['伤感', '孤独', '离别', '暗黑', '悲伤', '凄凉', '哀伤', '痛苦'];
+const UPBEAT_TERMS = ['俏皮', '庆祝', '夏天', '青春', '欢快', '快乐', '甜美', '元气'];
+const OPTION_KEYS = new Set(['profileOf', 'isModMode', 'recentModes', 'tasteBiasMap', 'casting', 'audioFp', 'excludeIds']);
+
 const clamp01 = (value) => Math.min(1, Math.max(0, Number(value) || 0));
+const round3 = (value) => Math.round(value * 1000) / 1000;
+
+const normalizeAudioPace = (audioFp) => {
+  const hint = audioFp?.ph ?? audioFp?.paceHint ?? null;
+  if (hint === 'd' || hint === 'dynamic') return 'dynamic';
+  if (hint === 's' || hint === 'static') return 'static';
+  if (hint === 'm' || hint === 'medium') return 'medium';
+  return null;
+};
+
+/**
+ * Derives `(pace, valence)` for a song from its Step 1 brief (with deterministic
+ * fallback for v1.1.0 / baseline cached briefs) and overrides `pace` when real
+ * audio measurement contradicts lyrics-only estimation (e.g. sad lyrics + EDM drop).
+ */
+const inferSongAxes = (brief, audioFp = null) => {
+  const energy = Number(brief?.energy?.overall ?? 0.5);
+  const motion = Number(brief?.visual?.motion ?? brief?.energy?.overall ?? 0.5);
+
+  let textPace;
+  if (VALID_PACES.includes(brief?.pace)) {
+    textPace = brief.pace;
+  } else if (energy >= 0.65 || motion >= 0.65) {
+    textPace = 'dynamic';
+  } else if (energy <= 0.35 && motion <= 0.35) {
+    textPace = 'static';
+  } else {
+    textPace = 'medium';
+  }
+
+  let valence;
+  if (VALID_VALENCES.includes(brief?.valence)) {
+    valence = brief.valence;
+  } else {
+    const terms = [...(Array.isArray(brief?.tags) ? brief.tags : []), ...(Array.isArray(brief?.mood) ? brief.mood : [])];
+    const hasMel = terms.some((t) => MELANCHOLIC_TERMS.some((m) => String(t).includes(m)));
+    const hasUp = terms.some((t) => UPBEAT_TERMS.some((u) => String(t).includes(u)));
+    const contrast = String(brief?.contrast ?? '');
+    const isContrastDance = textPace === 'dynamic' && /欢快|轻快|舞曲|蹦迪|热闹/.test(contrast);
+    if (hasMel && !hasUp && !isContrastDance) valence = 'melancholic';
+    else if (hasUp && !hasMel) valence = 'upbeat';
+    else valence = 'neutral';
+  }
+
+  const audioPace = normalizeAudioPace(audioFp);
+  let pace = textPace;
+  let audioOverrode = false;
+  if (audioPace === 'dynamic' && textPace !== 'dynamic') {
+    pace = 'dynamic';
+    audioOverrode = true;
+  } else if (audioPace === 'static' && textPace === 'dynamic') {
+    pace = 'static';
+    audioOverrode = true;
+  }
+
+  return { pace, valence, audioOverrode };
+};
 
 const axisCloseness = (visual, axes) => {
+  if (!axes) return 0.5;
   let total = 0;
   let weights = 0;
   for (const [axis, weight] of Object.entries(AXIS_WEIGHTS)) {
     if (visual?.[axis] === undefined) continue;
-    total += weight * Math.abs(clamp01(visual[axis]) - axes[axis]);
+    total += weight * Math.abs(clamp01(visual[axis]) - (Number(axes[axis]) || 0.5));
     weights += weight;
   }
   return weights > 0 ? 1 - total / weights : 0.5;
 };
 
-const energyFit = (energy, [low, high]) => {
-  if (energy === undefined || energy === null) return 0;
+const energyFit = (energy, range) => {
+  if (energy === undefined || energy === null || !Array.isArray(range)) return 0;
+  const [low, high] = range;
   const value = clamp01(energy);
   if (value >= low && value <= high) return 0.04;
   return -0.4 * (value < low ? low - value : value - high);
 };
 
-/* The brief's own words, where an image like "烟花" or "星空" would show up. */
 const imageryText = (brief) => [
   ...(Array.isArray(brief?.imagery) ? brief.imagery : []),
   brief?.summary ?? '',
   brief?.arc ?? '',
 ].join(' ');
 
+const violatesEnergyGuard = (songAxes, brief, profile) => {
+  const modePace = profile.pace ?? 'medium';
+  const modeValence = profile.valence ?? 'neutral';
+  if (songAxes.pace === 'dynamic' && modePace === 'static') return true;
+  const overall = Number(brief?.energy?.overall ?? (songAxes.pace === 'static' ? 0.25 : 0.5));
+  if (songAxes.pace === 'static' && overall <= 0.35 && modePace === 'dynamic' && modeValence === 'upbeat') return true;
+  return false;
+};
+
+const violatesValenceGuard = (songAxes, brief, profile) => {
+  const modePace = profile.pace ?? 'medium';
+  const modeValence = profile.valence ?? 'neutral';
+  const contrast = String(brief?.contrast ?? '');
+  const isContrastDance = songAxes.pace === 'dynamic' && /欢快|轻快|舞曲|蹦迪/.test(contrast);
+  if (songAxes.valence === 'melancholic' && !isContrastDance && modeValence === 'upbeat') return true;
+  if (songAxes.valence === 'upbeat' && modeValence === 'melancholic' && modePace === 'static') return true;
+  return false;
+};
+
 /**
- * @param brief  the step-1 brief
- * @param modeIds modes available right now (live registry)
- * @param bias   optional mode -> score adjustment learnt from the user (M5)
- * @returns {{ ranked: {id, score, why}[], unprofiled: string[], decisive: boolean }}
+ * Picks up to `limit` top candidates for Step 2 while guaranteeing at least 2
+ * candidates outside `recentModes[0..1]` whenever enough fresh candidates exist.
  */
-const rankModes = (brief, modeIds, bias = {}) => {
+const pickTopCandidates = (ranked, recentModes = [], limit = 4) => {
+  if (!Array.isArray(ranked) || ranked.length <= limit) return [...(ranked ?? [])];
+  const chosen = ranked.slice(0, limit);
+  const rest = ranked.slice(limit);
+  const hot = new Set((recentModes ?? []).slice(0, 2));
+  const minFresh = Math.min(2, ranked.filter((item) => !hot.has(item.id)).length);
+
+  while (chosen.filter((item) => !hot.has(item.id)).length < minFresh) {
+    const freshNext = rest.find((item) => !hot.has(item.id) && !chosen.some((c) => c.id === item.id));
+    if (!freshNext) break;
+    let replaceIdx = -1;
+    for (let i = chosen.length - 1; i >= 0; i -= 1) {
+      if (hot.has(chosen[i].id)) {
+        replaceIdx = i;
+        break;
+      }
+    }
+    if (replaceIdx === -1) break;
+    chosen.splice(replaceIdx, 1, freshNext);
+  }
+  return chosen;
+};
+
+const rankModes = (brief, availableModes = [], options = {}) => {
+  const isOpts = options && typeof options === 'object' && !Array.isArray(options)
+    && (Object.keys(options).length === 0 || Object.keys(options).some((k) => OPTION_KEYS.has(k)));
+  const opts = isOpts ? options : { tasteBiasMap: options ?? {} };
+
+  const profileOf = opts.profileOf ?? ((id) => (PROFILES[id] ? { ...PROFILES[id], id, source: 'builtin' } : null));
+  const isModMode = opts.isModMode ?? ((id) => !PROFILES[id] && String(id).startsWith('mod:'));
+  const recentModes = Array.isArray(opts.recentModes) ? opts.recentModes : [];
+  const tasteBiasMap = opts.tasteBiasMap ?? {};
+  const casting = opts.casting ?? { strategy: 'balanced', prefs: {} };
+  const excludeSet = new Set(Array.isArray(opts.excludeIds) ? opts.excludeIds : []);
+
+  const songAxes = inferSongAxes(brief, opts.audioFp ?? null);
   const tags = new Set(Array.isArray(brief?.tags) ? brief.tags : []);
   const text = imageryText(brief);
-  const ranked = [];
+
+  const banned = [];
   const unprofiled = [];
-  for (const id of modeIds) {
-    const profile = PROFILES[id];
+  const evaluated = [];
+
+  for (const item of availableModes) {
+    const id = typeof item === 'string' ? item : item?.id;
+    if (!id || excludeSet.has(id)) continue;
+    const pref = casting?.prefs?.[id];
+    if (pref?.status === 'ban') {
+      banned.push(id);
+      continue;
+    }
+    const profile = profileOf(item);
     if (!profile) {
       unprofiled.push(id);
       continue;
     }
+    if (profile.source === 'unknown') unprofiled.push(id);
+
     const closeness = axisCloseness(brief?.visual, profile.axes);
-    const fitHits = profile.fit.filter((tag) => tags.has(tag));
-    const avoidHits = profile.avoid.filter((tag) => tags.has(tag));
+    const fitList = Array.isArray(profile.fit) ? profile.fit : [];
+    const avoidList = Array.isArray(profile.avoid) ? profile.avoid : [];
+    const fitHits = fitList.filter((tag) => tags.has(tag));
+    const avoidHits = avoidList.filter((tag) => tags.has(tag));
     const tagScore = Math.max(-TAG_CAP, Math.min(TAG_CAP, fitHits.length * TAG_FIT - avoidHits.length * TAG_AVOID));
     const keywordHits = (profile.keywords ?? []).filter((word) => text.includes(word));
     const keywordScore = Math.min(KEYWORD_CAP, keywordHits.length * KEYWORD_HIT);
-    const taste = Number(bias[id]) || 0;
-    const score = closeness + tagScore + keywordScore + energyFit(brief?.energy?.overall, profile.energy) - (profile.penalty ?? 0) + taste;
-    ranked.push({
+    const taste = Number(tasteBiasMap[id]) || 0;
+
+    const baseScore = closeness
+      + tagScore
+      + keywordScore
+      + energyFit(brief?.energy?.overall, profile.energy)
+      - (Number(profile.penalty) || 0)
+      + taste;
+
+    const recentIdx = recentModes.indexOf(id);
+    const cooldownPenalty = recentIdx >= 0 && recentIdx < COOLDOWN_PENALTIES.length ? COOLDOWN_PENALTIES[recentIdx] : 0;
+
+    let castingBoost = 0;
+    if (pref?.status === 'fav') castingBoost += FAV_BOOST;
+    if (casting?.strategy === 'mod' && isModMode(item)) castingBoost += STRATEGY_BOOST;
+    else if (casting?.strategy === 'builtin' && !isModMode(item)) castingBoost += STRATEGY_BOOST;
+    castingBoost = round3(castingBoost);
+
+    evaluated.push({
       id,
-      score: Math.round(score * 1000) / 1000,
-      why: { closeness: Math.round(closeness * 100) / 100, fit: [...fitHits, ...keywordHits.map((word) => `「${word}」`)], avoid: avoidHits, ...(taste ? { taste } : {}) },
+      baseScore: round3(baseScore),
+      cooldownPenalty,
+      castingBoost,
+      profile,
+      badEnergy: violatesEnergyGuard(songAxes, brief, profile),
+      badValence: violatesValenceGuard(songAxes, brief, profile),
+      why: {
+        closeness: Math.round(closeness * 100) / 100,
+        fit: [...fitHits, ...keywordHits.map((word) => `「${word}」`)],
+        avoid: avoidHits,
+        ...(taste ? { taste } : {}),
+      },
     });
   }
-  ranked.sort((a, b) => b.score - a.score);
+
+  // Emergency safety net: if user banned every single mode on the host, unban the first available one.
+  if (evaluated.length === 0 && banned.length > 0) {
+    const fallbackId = banned[0];
+    const fallbackProfile = profileOf(fallbackId);
+    if (fallbackProfile) {
+      evaluated.push({
+        id: fallbackId,
+        baseScore: 0.5,
+        cooldownPenalty: 0,
+        castingBoost: 0,
+        profile: fallbackProfile,
+        badEnergy: false,
+        badValence: false,
+        why: { closeness: 0.5, fit: [], avoid: [] },
+      });
+    }
+  }
+
+  const minNeeded = Math.min(2, evaluated.length);
+  const strictList = evaluated.filter((item) => !item.badEnergy && !item.badValence);
+  let selected;
+  let guardRelaxed = 'none';
+
+  if (strictList.length >= minNeeded) {
+    selected = strictList.map((item) => ({ ...item, guardPenalty: 0 }));
+  } else {
+    const valenceRelaxedList = evaluated.filter((item) => !item.badEnergy);
+    if (valenceRelaxedList.length >= minNeeded) {
+      guardRelaxed = 'valence';
+      selected = valenceRelaxedList.map((item) => ({
+        ...item,
+        guardPenalty: item.badValence ? RELAX_VALENCE_PENALTY : 0,
+      }));
+    } else {
+      guardRelaxed = 'both';
+      selected = evaluated.map((item) => ({
+        ...item,
+        guardPenalty: item.badEnergy
+          ? RELAX_ENERGY_PENALTY
+          : (item.badValence ? RELAX_VALENCE_PENALTY : 0),
+      }));
+    }
+  }
+
+  const ranked = selected
+    .map(({ badEnergy, badValence, ...item }) => ({
+      ...item,
+      score: round3(item.baseScore + item.castingBoost - item.cooldownPenalty - item.guardPenalty),
+    }))
+    .sort((a, b) => b.score - a.score);
+
   const gap = ranked.length > 1 ? ranked[0].score - ranked[1].score : 1;
-  const decisive = gap >= DECISIVE_GAP && clamp01(brief?.confidence) >= DECISIVE_CONFIDENCE;
-  return { ranked, unprofiled, decisive };
+  const decisive = gap >= DECISIVE_GAP && clamp01(brief?.confidence) >= DECISIVE_CONFIDENCE && guardRelaxed === 'none';
+
+  return { ranked, guardRelaxed, songAxes, banned, unprofiled, decisive };
 };
-return { rankModes };
+return { COOLDOWN_PENALTIES, inferSongAxes, pickTopCandidates, rankModes };
 })();
 
-// ---- src/providers.mjs
-const __providers = (() => {
-// Endpoint presets for OpenAI-compatible chat APIs. A preset only fills in the
-// base URL and knows how that provider switches reasoning off; the model name is
-// always the user's (model lists change too often to ship), and "测试连接" can
-// fetch the provider's own list. Any other OpenAI-compatible endpoint works
-// through "自定义".
+// ---- src/mode-catalog.mjs
+const __mode_catalog = (() => {
+// Four-layer mode catalog covering all 20 builtin modes and arbitrary installed
+// third-party community visualizer mods:
+//   Layer 1 (`custom`)  : User Casting Room override (note / manual pace / valence)
+//   Layer 2 (`builtin` / `curated`) : Official PROFILES + hand-crafted MOD_MODE_PROFILES
+//   Layer 3 (`ai`)      : LLM auto-recognized third-party profile cache (invalidated on label change)
+//   Layer 4 (`unknown`) : Conservative neutral skeleton (0.5 axes, medium/neutral, -0.12 penalty)
 
-const PROVIDERS = {
-  custom: { label: '自定义（填下面的接口地址）', url: '' },
-  openai: { label: 'OpenAI', url: 'https://api.openai.com/v1', thinking: 'reasoning_effort' },
-  deepseek: { label: 'DeepSeek 深度求索', url: 'https://api.deepseek.com', thinking: 'thinking' },
-  dashscope: { label: '阿里云百炼（通义千问）', url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', thinking: 'enable_thinking' },
-  zhipu: { label: '智谱 BigModel（GLM）', url: 'https://open.bigmodel.cn/api/paas/v4', thinking: 'thinking' },
-  moonshot: { label: '月之暗面 Kimi', url: 'https://api.moonshot.cn/v1' },
-  volcengine: { label: '火山方舟（豆包）', url: 'https://ark.cn-beijing.volces.com/api/v3', thinking: 'thinking' },
-  siliconflow: { label: '硅基流动 SiliconFlow', url: 'https://api.siliconflow.cn/v1', thinking: 'enable_thinking' },
-  openrouter: { label: 'OpenRouter', url: 'https://openrouter.ai/api/v1' },
-  gemini: { label: 'Google Gemini（OpenAI 兼容端点）', url: 'https://generativelanguage.googleapis.com/v1beta/openai', thinking: 'reasoning_effort' },
-  ollama: { label: 'Ollama（本机）', url: 'http://localhost:11434/v1', local: true },
-  lmstudio: { label: 'LM Studio（本机）', url: 'http://localhost:1234/v1', local: true },
+const { PROFILES, TAGS } = __profiles;
+
+const VALID_PACES = ['static', 'medium', 'dynamic'];
+const VALID_VALENCES = ['melancholic', 'neutral', 'upbeat'];
+const AXES = ['motion', 'density', 'warmth', 'space', 'story'];
+const UNKNOWN_PENALTY = 0.12;
+
+const clamp01 = (v, fallback = 0.5) => {
+  const num = Number(v);
+  return Number.isFinite(num) ? Math.round(Math.min(1, Math.max(0, num)) * 100) / 100 : fallback;
 };
 
-/** The request fields each way of switching reasoning off sends. */
-const THINKING_OFF = {
-  thinking: { thinking: { type: 'disabled' } },
-  enable_thinking: { enable_thinking: false },
-  reasoning_effort: { reasoning_effort: 'low' },
-  none: {},
+const extractModId = (modeId) => /^mod:([^:]+):/.exec(String(modeId ?? ''))?.[1] ?? null;
+
+/** Hand-crafted profiles for 17 popular Folia community lyric visualizer mods. */
+const MOD_MODE_PROFILES = {
+  'mod:huajian:stage': {
+    name: '花笺',
+    host: '单曲 1~2 个专精高质感场景：书页手稿、宣纸墨韵与电影级自然光影交织，克制隽永',
+    axes: { motion: 0.35, density: 0.42, warmth: 0.78, space: 0.55, story: 0.88 },
+    energy: [0.15, 0.72],
+    pace: 'medium',
+    valence: 'neutral',
+    fit: ['古风', '抒情', '民谣', '叙事', '温柔', '怀旧'],
+    avoid: ['说唱', '电子', '愤怒'],
+    keywords: ['花笺', '诗', '书信', '江湖', '月光', '烟雨', '落花', '故人'],
+  },
+  'mod:cinerama:stage': {
+    name: '巨幕',
+    host: '宽银幕电影画幅配胶片暗角与字幕呼吸转场，故事与史诗大片感强烈',
+    axes: { motion: 0.5, density: 0.38, warmth: 0.55, space: 0.82, story: 0.85 },
+    energy: [0.25, 0.9],
+    pace: 'medium',
+    valence: 'neutral',
+    fit: ['壮阔', '管弦', '叙事', '抒情', '怀旧'],
+    avoid: ['俏皮'],
+    keywords: ['电影', '银幕', '终章', '序幕', '远方', '宿命'],
+  },
+  'mod:vinyl-disc:stage': {
+    name: '黑胶唱片',
+    host: '旋转黑胶唱盘与唱针质感，歌词在温暖复古版面旁缓缓推进',
+    axes: { motion: 0.25, density: 0.45, warmth: 0.82, space: 0.25, story: 0.55 },
+    energy: [0.12, 0.65],
+    pace: 'static',
+    valence: 'neutral',
+    fit: ['爵士', '怀旧', 'R&B', '民谣', '温柔', '夜晚'],
+    avoid: ['激昂', '科幻', '动漫'],
+    keywords: ['唱片', '黑胶', '留声机', '老歌', '爵士', '微醺'],
+  },
+  'mod:wave-light:stage': {
+    name: '动感波光',
+    host: '流体光波与音频能量共振翻涌，歌词随律动发光跃动',
+    axes: { motion: 0.78, density: 0.55, warmth: 0.5, space: 0.7, story: 0.35 },
+    energy: [0.45, 0.98],
+    pace: 'dynamic',
+    valence: 'upbeat',
+    fit: ['电子', '流行', '激昂', '夏天', '庆祝'],
+    avoid: ['孤独', '离别', '民谣'],
+    keywords: ['浪潮', '霓虹', '律动', '电音', '派对'],
+  },
+  'mod:sweet-lyrics:stage': {
+    name: '甜心歌词',
+    host: '轻盈糖果色调与灵动弹跳字卡，洋溢恋爱甜度与少女元气',
+    axes: { motion: 0.58, density: 0.52, warmth: 0.9, space: 0.25, story: 0.5 },
+    energy: [0.3, 0.85],
+    pace: 'medium',
+    valence: 'upbeat',
+    fit: ['俏皮', '浪漫', '青春', '流行', '对唱', '治愈'],
+    avoid: ['暗黑', '伤感', '愤怒', '壮阔', '离别'],
+    keywords: ['心动', '喜欢', '甜', '草莓', '气泡', '初恋'],
+  },
+  'mod:visualizer52hz:rings': {
+    name: '52Hz',
+    host: '深海声呐同心圆环随音频脉动扩散，孤寂空灵而克制',
+    axes: { motion: 0.38, density: 0.32, warmth: 0.3, space: 0.78, story: 0.45 },
+    energy: [0.15, 0.7],
+    pace: 'medium',
+    valence: 'melancholic',
+    fit: ['孤独', '梦幻', '电子', '纯音乐', '夜晚', '伤感'],
+    avoid: ['俏皮', '庆祝', '对唱'],
+    keywords: ['深海', '鲸', '52Hz', '海底', '回声', '频率'],
+  },
+  'mod:miside-drop:stage': {
+    name: '米塔掉落',
+    host: '次元立体字块按节拍重力坠落碰撞，二次元节奏感鲜明',
+    axes: { motion: 0.8, density: 0.65, warmth: 0.6, space: 0.55, story: 0.4 },
+    energy: [0.45, 0.95],
+    pace: 'dynamic',
+    valence: 'upbeat',
+    fit: ['动漫', '电子', '俏皮', '流行', '说唱'],
+    avoid: ['管弦', '古风', '离别', '伤感'],
+    keywords: ['游戏', '像素', '次元', '节拍'],
+  },
+  'mod:stardrift:stage': {
+    name: '星轨漂流',
+    host: '漫天星尘与深空星轨缓慢旋移，歌词悬浮于浩瀚夜空',
+    axes: { motion: 0.45, density: 0.42, warmth: 0.4, space: 0.92, story: 0.5 },
+    energy: [0.2, 0.8],
+    pace: 'medium',
+    valence: 'neutral',
+    fit: ['梦幻', '科幻', '浪漫', '夜晚', '壮阔', '纯音乐'],
+    avoid: ['说唱', '愤怒'],
+    keywords: ['星辰', '银河', '星轨', '夜空', '流星', '宇宙'],
+  },
+  'mod:kotonoha:stage': {
+    name: '言叶',
+    host: '日式庭院雨丝与翠绿光斑轻摇，细明体歌词安静浮现如散文诗',
+    axes: { motion: 0.24, density: 0.35, warmth: 0.68, space: 0.4, story: 0.82 },
+    energy: [0.1, 0.6],
+    pace: 'static',
+    valence: 'melancholic',
+    fit: ['治愈', '抒情', '动漫', '自然', '伤感', '温柔'],
+    avoid: ['摇滚', '说唱', '激昂', '愤怒'],
+    keywords: ['梅雨', '庭院', '叶', '雨声', '蝉鸣', '思念'],
+  },
+  'mod:letterpress:stage': {
+    name: '活字印书',
+    host: '复古铅字排版与纸张压痕肌理，像翻阅一册精装文学诗集',
+    axes: { motion: 0.22, density: 0.55, warmth: 0.72, space: 0.18, story: 0.85 },
+    energy: [0.1, 0.58],
+    pace: 'static',
+    valence: 'neutral',
+    fit: ['民谣', '叙事', '怀旧', '独白', '文学', '温柔'].filter((t) => TAGS.includes(t)),
+    avoid: ['电子', '激昂', '科幻', '庆祝'],
+    keywords: ['书页', '铅字', '诗集', '章节', '往事'],
+  },
+  'mod:moonfall:stage': {
+    name: '月落',
+    host: '清冷月华倾泻水面泛起幽微银波，氛围孤清静谧',
+    axes: { motion: 0.25, density: 0.3, warmth: 0.42, space: 0.68, story: 0.65 },
+    energy: [0.1, 0.58],
+    pace: 'static',
+    valence: 'melancholic',
+    fit: ['古风', '孤独', '夜晚', '伤感', '离别', '纯音乐'],
+    avoid: ['俏皮', '庆祝', '说唱', '激昂'],
+    keywords: ['明月', '月光', '霜', '寒夜', '孤影'],
+  },
+  'mod:sandglint:stage': {
+    name: '流沙微光',
+    host: '细碎金沙随风轻扬闪烁，时光流逝感柔和细腻',
+    axes: { motion: 0.42, density: 0.45, warmth: 0.7, space: 0.55, story: 0.6 },
+    energy: [0.2, 0.72],
+    pace: 'medium',
+    valence: 'neutral',
+    fit: ['时间', '怀旧', '抒情', '释然', '温柔'],
+    avoid: ['愤怒', '俏皮'],
+    keywords: ['流沙', '沙漏', '岁月', '尘埃', '余晖'],
+  },
+  'mod:huayu:stage': {
+    name: '花语',
+    host: '柔美花瓣随微风飘落舞台，温婉浪漫且富有季节气息',
+    axes: { motion: 0.38, density: 0.45, warmth: 0.85, space: 0.45, story: 0.65 },
+    energy: [0.18, 0.7],
+    pace: 'medium',
+    valence: 'neutral',
+    fit: ['浪漫', '温柔', '古风', '治愈', '抒情', '青春'],
+    avoid: ['暗黑', '愤怒', '科幻', '说唱'],
+    keywords: ['花瓣', '樱花', '春风', '花开', '芬芳'],
+  },
+  'mod:visualizer-kinetic:stage': {
+    name: '动能排版',
+    host: '大字号动态海报级 Kinetic Typography，字群高速冲撞翻转卡点',
+    axes: { motion: 0.88, density: 0.72, warmth: 0.45, space: 0.5, story: 0.55 },
+    energy: [0.55, 1],
+    pace: 'dynamic',
+    valence: 'neutral',
+    fit: ['说唱', '摇滚', '电子', '激昂', '愤怒', '城市'],
+    avoid: ['纯音乐', '治愈', '温柔', '民谣'],
+    keywords: ['街头', '爆发', '节奏', '宣言'],
+  },
+  'mod:visualizer-motionlab:stage': {
+    name: '动效工坊',
+    host: '多维几何切片与现代 MG 曲线流畅衔接，节奏明快富有设计感',
+    axes: { motion: 0.76, density: 0.62, warmth: 0.52, space: 0.65, story: 0.5 },
+    energy: [0.45, 0.95],
+    pace: 'dynamic',
+    valence: 'upbeat',
+    fit: ['流行', '电子', '动漫', '青春', '激昂'],
+    avoid: ['孤独', '古风', '离别'],
+    keywords: ['霓虹', '都市', '跃动'],
+  },
+  'mod:dopamine:stage': {
+    name: '多巴胺',
+    host: '高饱和撞色贴纸与欢快节拍蹦跳，满屏快乐多巴胺气息',
+    axes: { motion: 0.75, density: 0.68, warmth: 0.88, space: 0.3, story: 0.4 },
+    energy: [0.45, 0.98],
+    pace: 'dynamic',
+    valence: 'upbeat',
+    fit: ['俏皮', '庆祝', '夏天', '青春', '流行'],
+    avoid: ['伤感', '暗黑', '孤独', '离别', '管弦'],
+    keywords: ['派对', '快乐', '汽水', '彩色', '狂欢'],
+  },
+  'mod:aftertide:stage': {
+    name: '余潮',
+    host: '海岸潮汐轻拍沙滩留白，水光呼吸般退去，宁静释然',
+    axes: { motion: 0.3, density: 0.32, warmth: 0.6, space: 0.62, story: 0.65 },
+    energy: [0.15, 0.65],
+    pace: 'static',
+    valence: 'neutral',
+    fit: ['自然', '释然', '治愈', '抒情', '夏天'],
+    avoid: ['愤怒', '说唱', '暗黑'],
+    keywords: ['海浪', '潮汐', '海岸', '海风', '日落'],
+  },
 };
 
-/* Hosts whose switch is known, for "自动" with a custom URL. */
-const HOST_RULES = [
-  [/deepseek\.com/, 'thinking'],
-  [/bigmodel\.cn/, 'thinking'],
-  [/volces\.com/, 'thinking'],
-  [/dashscope|aliyuncs\.com/, 'enable_thinking'],
-  [/siliconflow/, 'enable_thinking'],
-  [/api\.openai\.com/, 'reasoning_effort'],
-  [/generativelanguage\.googleapis\.com/, 'reasoning_effort'],
-];
-
-/** `auto` resolves by preset, then by host; anything else is used as given. */
-const thinkingMethodFor = ({ method, provider, url }) => {
-  if (method && method !== 'auto') return method;
-  if (PROVIDERS[provider]?.thinking) return PROVIDERS[provider].thinking;
-  const host = String(url).toLowerCase();
-  return HOST_RULES.find(([pattern]) => pattern.test(host))?.[1] ?? 'none';
-};
-
-/** The base URL in effect: the user's own, or the preset's. */
-const baseUrlFor = ({ provider, baseUrl }) => String(baseUrl ?? '').trim() || PROVIDERS[provider]?.url || '';
-
-/** Local servers (Ollama, LM Studio, anything on this machine) need no key. */
-const isLocalUrl = (url) => /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)(:\d+)?(\/|$)/i.test(String(url).trim());
-
-/**
- * `<base>/<endpoint>`: a bare host gets `/v1` first (DeepSeek, most gateways);
- * a base that already has a path (`/v1`, `/api/v3`, `/v1beta/openai`) is used
- * as is. A full `.../chat/completions` URL is trimmed back to its base first.
- */
-const endpointUrl = (base, endpoint) => {
-  let url = String(base ?? '').trim();
-  if (!url) return null;
-  if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
-  const cut = url.search(/[?#]/);
-  const query = cut === -1 ? '' : url.slice(cut);
-  let path = (cut === -1 ? url : url.slice(0, cut)).replace(/\/+$/, '').replace(/\/(chat\/completions|models)$/i, '');
-  if (/^https?:\/\/[^/]+$/i.test(path)) path += '/v1';
-  return `${path}/${endpoint}${query}`;
-};
-return { PROVIDERS, THINKING_OFF, thinkingMethodFor, baseUrlFor, isLocalUrl, endpointUrl };
-})();
-
-// ---- src/llm.mjs
-const __llm = (() => {
-// OpenAI-compatible chat calls through `folium.net.fetch` (host-side, no CORS,
-// timeout at most 60 s), written to work with whatever endpoint a community user
-// brings: OpenAI, Chinese providers, OpenRouter, local Ollama / LM Studio.
-//
-// Providers disagree on optional fields (JSON mode, how to switch reasoning off,
-// max_tokens vs max_completion_tokens, whether temperature is allowed). The
-// request starts with all of them and, when the provider rejects one, drops or
-// swaps the field its error names and retries. What worked is handed back as a
-// `compat` record so the next call for the same endpoint and model starts right.
-
-const { endpointUrl } = __providers;
-
-const TIMEOUT_MS = 45000;
-const MAX_TOKENS = 1200;
-const MAX_ATTEMPTS = 6;
-const OPTIONAL_FIELDS = ['response_format', 'thinking', 'enable_thinking', 'reasoning_effort', 'temperature'];
-
-const extractJson = (raw) => {
-  let text = String(raw ?? '').trim();
-  // Some local models wrap their answer in a <think> block even when asked not to.
-  text = text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
-  if (text.startsWith('```')) text = text.replace(/^```[a-zA-Z]*\s*/, '').replace(/\s*```$/, '').trim();
-  if (!text.startsWith('{')) {
-    const start = text.indexOf('{');
-    const end = text.lastIndexOf('}');
-    if (start !== -1 && end > start) text = text.slice(start, end + 1);
+const CURATED_BY_MOD_ID = (() => {
+  const map = new Map();
+  for (const [modeId, profile] of Object.entries(MOD_MODE_PROFILES)) {
+    const modId = extractModId(modeId);
+    if (modId && !map.has(modId)) map.set(modId, profile);
   }
-  return JSON.parse(text);
-};
+  return map;
+})();
 
-const contentOf = (message) => {
-  const content = message?.content;
-  if (typeof content === 'string') return content;
-  if (Array.isArray(content)) return content.map((part) => (typeof part === 'string' ? part : part?.text ?? '')).join('');
-  return '';
-};
+const DESCRIBE_MODS_SYSTEM = [
+  '你是歌词舞台视觉分析师。用户安装了一批第三方歌词动画模组，请根据每个模式的 id、显示名称、所属模组名以及可调选项名，推断它的视觉风格画像。',
+  `fit 和 avoid 中的标签只能从以下词表里挑选（每项 0~5 个）：${TAGS.join('、')}`,
+  'pace 只能是 "static"（静态低频，如信纸/海报/雨窗）、"medium"（中速叙事）、"dynamic"（高频强动感，如快切/粒子穿梭/蹦迪）。',
+  'valence 只能是 "melancholic"（忧郁克制/冷寂）、"neutral"（中性百搭）、"upbeat"（欢快甜美/派对庆典）。',
+  '只输出一个 JSON 对象，不要任何解释文字：',
+  '{ "profiles": { "模式id": { "host": "不超过 40 字画面描述", "axes": { "motion": 0~1, "density": 0~1, "warmth": 0~1, "space": 0~1, "story": 0~1 }, "energy": [下限0~1, 上限0~1], "pace": "static|medium|dynamic", "valence": "melancholic|neutral|upbeat", "fit": ["标签"], "avoid": ["标签"], "keywords": ["0~5个具象词"] } } }',
+].join('\n');
 
-/** Token counts, cache hits and reasoning tokens under the field names in use. */
-const usageOf = (usage) => ({
-  input: Number(usage?.prompt_tokens) || 0,
-  output: Number(usage?.completion_tokens) || 0,
-  cached: Number(usage?.prompt_cache_hit_tokens ?? usage?.prompt_tokens_details?.cached_tokens) || 0,
-  reasoning: Number(usage?.completion_tokens_details?.reasoning_tokens) || 0,
-});
+const createModeCatalog = (store = null) => {
+  let aiProfiles = {};
+  let casting = { strategy: 'balanced', prefs: {} };
+  let liveList = [];
+  const liveMap = new Map();
 
-const redact = (text, apiKey) => String(text)
-  .split(apiKey || '\u0000').join('[已隐藏]')
-  .replace(/(Bearer\s+)[A-Za-z0-9._~+/-]{8,}/gi, '$1[已隐藏]')
-  .replace(/("?(?:api[_-]?key|authorization|token)"?\s*[:=]\s*"?)[^"\s,}]{8,}/gi, '$1[已隐藏]');
-
-/* What a status means to someone who just pasted a key in. */
-const explainStatus = (status) => ({
-  401: '密钥无效或已过期',
-  402: '账户余额不足',
-  403: '没有权限使用这个模型或接口',
-  404: '地址或模型名不对（用“测试连接”看看可用的模型）',
-  429: '请求太频繁或额度用完了',
-}[status] ?? (status >= 500 ? '服务商那边出错了，稍后再试' : ''));
-
-const headersFor = (apiKey) => ({
-  'Content-Type': 'application/json',
-  ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
-});
-
-/** The request body for this attempt, from the compat record. */
-const bodyFor = ({ model, temperature, thinkingFields, system, user }, compat) => {
-  const body = {
-    model,
-    messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
-    temperature,
-    stream: false,
-    response_format: { type: 'json_object' },
-    ...thinkingFields,
+  const init = async () => {
+    if (store?.getModeProfiles) aiProfiles = (await store.getModeProfiles()) ?? {};
+    if (store?.getCasting) casting = (await store.getCasting()) ?? { strategy: 'balanced', prefs: {} };
   };
-  body[compat.maxTokensField ?? 'max_tokens'] = MAX_TOKENS;
-  for (const field of compat.drop ?? []) delete body[field];
-  return body;
+
+  const setCasting = (next) => {
+    casting = {
+      strategy: next?.strategy ?? 'balanced',
+      prefs: next?.prefs && typeof next.prefs === 'object' ? { ...next.prefs } : {},
+    };
+  };
+
+  const syncLiveModes = (modes = []) => {
+    liveList = Array.isArray(modes) ? [...modes] : [];
+    liveMap.clear();
+    for (const mode of liveList) {
+      if (mode?.id) liveMap.set(mode.id, mode);
+    }
+  };
+
+  const resolveIdAndLive = (modeOrId) => {
+    if (typeof modeOrId === 'string') return { id: modeOrId, live: liveMap.get(modeOrId) ?? null };
+    const id = modeOrId?.id ?? '';
+    return { id, live: modeOrId ?? liveMap.get(id) ?? null };
+  };
+
+  const isModMode = (modeOrId) => {
+    const { id, live } = resolveIdAndLive(modeOrId);
+    if (live?.kind) return live.kind === 'mod';
+    return !PROFILES[id] && String(id).startsWith('mod:');
+  };
+
+  const curatedOf = (id) => {
+    if (MOD_MODE_PROFILES[id]) return MOD_MODE_PROFILES[id];
+    const modId = extractModId(id);
+    return modId ? (CURATED_BY_MOD_ID.get(modId) ?? null) : null;
+  };
+
+  const validAiOf = (id, liveLabel) => {
+    const cached = aiProfiles[id];
+    if (!cached || typeof cached !== 'object') return null;
+    if (liveLabel && cached.label && cached.label !== liveLabel) return null;
+    return cached;
+  };
+
+  const baseProfileOf = (modeOrId) => {
+    const { id, live } = resolveIdAndLive(modeOrId);
+    const liveLabel = live?.label || '';
+
+    if (PROFILES[id]) {
+      return {
+        ...PROFILES[id],
+        id,
+        name: PROFILES[id].name || liveLabel || id,
+        source: 'builtin',
+      };
+    }
+
+    const curated = curatedOf(id);
+    if (curated) {
+      return {
+        ...curated,
+        id,
+        name: liveLabel && !MOD_MODE_PROFILES[id] ? liveLabel : (curated.name || liveLabel || id),
+        knobs: curated.knobs ?? {},
+        source: 'curated',
+      };
+    }
+
+    const ai = validAiOf(id, liveLabel);
+    if (ai) {
+      return {
+        id,
+        name: liveLabel || ai.name || ai.label || id,
+        host: ai.host || `${liveLabel || id}（AI 已识别第三方模组）`,
+        axes: { motion: 0.5, density: 0.5, warmth: 0.5, space: 0.5, story: 0.5, ...(ai.axes ?? {}) },
+        energy: Array.isArray(ai.energy) && ai.energy.length === 2 ? ai.energy : [0.25, 0.8],
+        pace: VALID_PACES.includes(ai.pace) ? ai.pace : 'medium',
+        valence: VALID_VALENCES.includes(ai.valence) ? ai.valence : 'neutral',
+        fit: Array.isArray(ai.fit) ? ai.fit : [],
+        avoid: Array.isArray(ai.avoid) ? ai.avoid : [],
+        keywords: Array.isArray(ai.keywords) ? ai.keywords : [],
+        knobs: {},
+        source: 'ai',
+      };
+    }
+
+    const display = liveLabel || id;
+    return {
+      id,
+      name: display,
+      host: `${display}（第三方歌词动画模组，待进一步认识）`,
+      axes: { motion: 0.5, density: 0.5, warmth: 0.5, space: 0.5, story: 0.5 },
+      energy: [0.25, 0.8],
+      pace: 'medium',
+      valence: 'neutral',
+      fit: [],
+      avoid: [],
+      keywords: [],
+      knobs: {},
+      penalty: UNKNOWN_PENALTY,
+      source: 'unknown',
+    };
+  };
+
+  const profileOf = (modeOrId) => {
+    const base = baseProfileOf(modeOrId);
+    const pref = casting?.prefs?.[base.id];
+    const note = typeof pref?.note === 'string' ? pref.note.trim().slice(0, 80) : '';
+    const customPace = VALID_PACES.includes(pref?.pace) ? pref.pace : null;
+    const customValence = VALID_VALENCES.includes(pref?.valence) ? pref.valence : null;
+
+    if (!note && !customPace && !customValence) return base;
+
+    const noteTags = note ? TAGS.filter((tag) => note.includes(tag) && !base.fit.includes(tag)) : [];
+    return {
+      ...base,
+      pace: customPace ?? base.pace,
+      valence: customValence ?? base.valence,
+      host: note ? `${base.host}（用户提示：${note}）` : base.host,
+      fit: noteTags.length > 0 ? [...base.fit, ...noteTags] : base.fit,
+      userNote: note,
+      penalty: base.source === 'unknown' ? 0 : (base.penalty ?? 0),
+      baseSource: base.source,
+      source: 'custom',
+    };
+  };
+
+  const labelOf = (modeOrId) => {
+    const { id, live } = resolveIdAndLive(modeOrId);
+    if (PROFILES[id]?.name) return PROFILES[id].name;
+    if (live?.label && live.label !== id) return live.label;
+    return curatedOf(id)?.name || aiProfiles[id]?.label || live?.label || id;
+  };
+
+  const sourceOf = (modeOrId) => profileOf(modeOrId).source;
+
+  const listUnprofiledModes = (modes = null) => {
+    const list = Array.isArray(modes) ? modes : liveList;
+    return list.filter((mode) => {
+      if (!mode?.id || PROFILES[mode.id] || curatedOf(mode.id)) return false;
+      return !validAiOf(mode.id, mode.label);
+    });
+  };
+
+  const buildDescribePrompt = (modes = []) => {
+    const items = modes.map((mode) => ({
+      id: mode.id,
+      label: mode.label || mode.id,
+      modId: extractModId(mode.id) || mode.id,
+      tuningKeys: Object.keys(mode.tuning ?? {}),
+    }));
+    return {
+      system: DESCRIBE_MODS_SYSTEM,
+      user: `请为以下 ${items.length} 个歌词动画模组生成视觉画像：\n${JSON.stringify(items, null, 2)}`,
+    };
+  };
+
+  const parseDescribeResponse = (rawJson, targetModes = null) => {
+    const container = rawJson?.profiles && typeof rawJson.profiles === 'object' ? rawJson.profiles : rawJson;
+    if (!container || typeof container !== 'object' || Array.isArray(container)) return {};
+
+    const allowedMap = new Map();
+    const candidates = Array.isArray(targetModes) ? targetModes : liveList;
+    for (const mode of candidates) {
+      if (mode?.id) allowedMap.set(mode.id, mode);
+    }
+
+    const validTags = new Set(TAGS);
+    const out = {};
+    for (const [id, raw] of Object.entries(container)) {
+      if (allowedMap.size > 0 && !allowedMap.has(id)) continue;
+      if (!raw || typeof raw !== 'object') continue;
+      const target = allowedMap.get(id) ?? liveMap.get(id);
+      const axes = {};
+      for (const axis of AXES) axes[axis] = clamp01(raw.axes?.[axis], 0.5);
+      const e0 = clamp01(Array.isArray(raw.energy) ? raw.energy[0] : 0.25, 0.25);
+      const e1 = clamp01(Array.isArray(raw.energy) ? raw.energy[1] : 0.8, 0.8);
+      const energy = e0 <= e1 ? [e0, e1] : [e1, e0];
+      out[id] = {
+        label: target?.label || String(raw.label ?? id),
+        host: String(raw.host ?? `${target?.label || id}（AI 识别模组）`).slice(0, 80),
+        axes,
+        energy,
+        pace: VALID_PACES.includes(raw.pace) ? raw.pace : 'medium',
+        valence: VALID_VALENCES.includes(raw.valence) ? raw.valence : 'neutral',
+        fit: (Array.isArray(raw.fit) ? raw.fit : []).filter((t) => validTags.has(t)).slice(0, 6),
+        avoid: (Array.isArray(raw.avoid) ? raw.avoid : []).filter((t) => validTags.has(t)).slice(0, 6),
+        keywords: (Array.isArray(raw.keywords) ? raw.keywords : []).map((w) => String(w).trim()).filter(Boolean).slice(0, 6),
+        at: Date.now(),
+      };
+    }
+    return out;
+  };
+
+  const saveGeneratedProfiles = async (parsedProfiles) => {
+    aiProfiles = { ...aiProfiles, ...(parsedProfiles ?? {}) };
+    if (store?.saveModeProfiles) aiProfiles = await store.saveModeProfiles(aiProfiles);
+    return aiProfiles;
+  };
+
+  const clearGeneratedProfiles = async () => {
+    aiProfiles = {};
+    if (store?.saveModeProfiles) await store.saveModeProfiles({});
+  };
+
+  return {
+    init,
+    syncLiveModes,
+    setCasting,
+    getCasting: () => casting,
+    profileOf,
+    baseProfileOf,
+    labelOf,
+    sourceOf,
+    isModMode,
+    listModes: () => [...liveList],
+    listUnprofiledModes,
+    buildDescribePrompt,
+    parseDescribeResponse,
+    saveGeneratedProfiles,
+    clearGeneratedProfiles,
+  };
+};
+return { extractModId, MOD_MODE_PROFILES, DESCRIBE_MODS_SYSTEM, createModeCatalog };
+})();
+
+// ---- src/audio-probe.mjs
+const __audio_probe = (() => {
+// Dual-layer audio perception engine:
+//   Layer 1 (`readHostAnalysis`) : Zero-permission read of cached `folium.analysis`
+//                                  (Folium 2.5+) for exact BPM, beat impact & drums.
+//   Layer 2 (`createAudioProbe`) : Invisible `stageLayers` audio analyser sampling
+//                                  throttled to 10 Hz (every 100 ms), aggregated by
+//                                  `songKey` across visualizer remounts, producing a
+//                                  <50B fingerprint `{ e, b, d, p, ph }` and flagging
+//                                  lyrics-vs-audio energy contradictions ("丧词炸曲").
+
+const { songKeyOf } = __song_context;
+
+const SAMPLE_INTERVAL_MS = 100;
+const MIN_READY_SECONDS = 45;
+const MAX_SAMPLES_PER_SONG = 6000; // 10 min @ 10 Hz
+const MAX_CACHED_ACCUMULATORS = 4;
+
+const clamp01 = (v) => Math.min(1, Math.max(0, Number(v) || 0));
+const round2 = (v) => Math.round(clamp01(v) * 100) / 100;
+
+const meanOf = (values) => {
+  if (!Array.isArray(values) || values.length === 0) return 0;
+  let sum = 0;
+  for (let i = 0; i < values.length; i += 1) sum += Number(values[i]) || 0;
+  return sum / values.length;
 };
 
-/* Reads a 400/422 body for the field it complains about and returns the next
- * compat record, or null when there is nothing left to try. */
-const nextCompat = (compat, body, errorText) => {
-  const text = errorText.toLowerCase();
-  if ((compat.maxTokensField ?? 'max_tokens') === 'max_tokens' && text.includes('max_tokens')) {
-    return { ...compat, maxTokensField: 'max_completion_tokens' };
-  }
-  const named = OPTIONAL_FIELDS.find((field) => field in body && text.includes(field));
-  const field = named ?? OPTIONAL_FIELDS.find((name) => name in body);
-  if (!field) return null;
-  return { ...compat, drop: [...new Set([...(compat.drop ?? []), field])] };
+const percentileOf = (values, q = 0.9) => {
+  if (!Array.isArray(values) || values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.floor(sorted.length * q)));
+  return sorted[idx];
+};
+
+const paceWordOf = (ph) => {
+  if (ph === 'd' || ph === 'dynamic') return '高能动感';
+  if (ph === 's' || ph === 'static') return '静谧舒缓';
+  return '中速均衡';
+};
+
+/** Formats an audio fingerprint or host analysis record into a single compact line for prompts. */
+const summarizeAudioFingerprint = (fp) => {
+  if (!fp || typeof fp !== 'object') return '';
+  const parts = [];
+  if (Number(fp.bpm) > 0) parts.push(`BPM ${Math.round(fp.bpm)}`);
+  parts.push(`实测音频能量均值 ${round2(fp.e)}（峰值 P90 ${round2(fp.p)}）`);
+  parts.push(`低频鼓点驱动 ${round2(fp.b)}`);
+  if (Number(fp.d) > 0) parts.push(`段落动态差 ${round2(fp.d)}`);
+  parts.push(`听感律动定档：${paceWordOf(fp.ph ?? fp.paceHint)}`);
+  return parts.join('，');
 };
 
 /**
- * @returns {Promise<{ json, usage, ms, thought: boolean, compat }>}
- *   `thought` is true when the model spent tokens reasoning anyway.
+ * Layer 1: Reads Folia's already-cached beat/drum analysis (`folium.analysis`)
+ * without ever triggering GPU separation. Safe no-op (`null`) on older hosts.
  */
-const chatJson = async ({ fetch, baseUrl, apiKey, model, temperature, thinkingFields = {}, system, user, compat: start = {} }) => {
-  const url = endpointUrl(baseUrl, 'chat/completions');
-  if (!url) throw new Error('还没有选择服务商或填写接口地址');
-  if (!model) throw new Error('还没有填写模型名');
-  let compat = { drop: [], ...start };
-  const started = performance.now();
-  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
-    const body = bodyFor({ model, temperature, thinkingFields, system, user }, compat);
-    let response;
-    try {
-      response = await fetch(url, { method: 'POST', headers: headersFor(apiKey), body: JSON.stringify(body), timeoutMs: TIMEOUT_MS });
-    } catch (error) {
-      throw new Error(`连不上接口：${redact(error?.message ?? error, apiKey)}`);
-    }
-    if (response.ok) {
-      let data;
-      try {
-        data = response.json();
-      } catch {
-        throw new Error('接口返回的不是 JSON（地址可能填错了）');
-      }
-      const choice = data?.choices?.[0];
-      const text = contentOf(choice?.message);
-      const usage = usageOf(data?.usage);
-      const thought = Boolean(choice?.message?.reasoning_content || choice?.message?.reasoning || usage.reasoning > 0);
-      if (!text) {
-        throw new Error(choice?.finish_reason === 'length'
-          ? '回答被长度上限截断：这个模型可能在“思考”，在设置里换一种关闭思考的方式，或换个模型'
-          : '接口返回了空内容');
-      }
-      let json;
-      try {
-        json = extractJson(text);
-      } catch {
-        throw new Error(`模型没有按要求返回 JSON：${text.slice(0, 120)}`);
-      }
-      return { json, usage, ms: Math.round(performance.now() - started), thought, compat };
-    }
-    const errorText = (() => {
-      try {
-        return redact(response.text(), apiKey);
-      } catch {
-        return '';
-      }
-    })();
-    const retryable = response.status === 400 || response.status === 422;
-    const next = retryable ? nextCompat(compat, body, errorText) : null;
-    if (!next) {
-      const hint = explainStatus(response.status);
-      throw new Error(`接口返回 ${response.status}${hint ? `（${hint}）` : ''}：${errorText.slice(0, 240) || response.statusText}`);
-    }
-    compat = next;
-  }
-  throw new Error('接口一直拒绝请求，换个模型试试');
-};
-
-/** GET /models, as most OpenAI-compatible servers offer it. */
-const listModels = async ({ fetch, baseUrl, apiKey }) => {
-  const url = endpointUrl(baseUrl, 'models');
-  if (!url) throw new Error('还没有选择服务商或填写接口地址');
-  const response = await fetch(url, { method: 'GET', headers: headersFor(apiKey), timeoutMs: 15000 });
-  if (!response.ok) {
-    const hint = explainStatus(response.status);
-    throw new Error(`获取模型列表失败 ${response.status}${hint ? `（${hint}）` : ''}`);
-  }
-  const data = response.json();
-  const list = Array.isArray(data?.data) ? data.data : (Array.isArray(data?.models) ? data.models : []);
-  return list.map((item) => (typeof item === 'string' ? item : item?.id ?? item?.name)).filter(Boolean).sort();
-};
-
-const PING_SYSTEM = '只输出一个 JSON 对象：{"ok": true, "word": "一个描述夜晚的中文词"}';
-
-/** "测试连接": the model list (when offered) and one tiny JSON call. */
-const testConnection = async ({ fetch, baseUrl, apiKey, model, thinkingFields, compat }) => {
-  const report = { models: null, modelsError: null, modelListed: null, chat: null, chatError: null };
+const readHostAnalysis = async (folium, song) => {
+  if (typeof folium?.analysis?.getBeats !== 'function') return null;
   try {
-    report.models = await listModels({ fetch, baseUrl, apiKey });
-    report.modelListed = report.models.length === 0 ? null : report.models.includes(model);
-  } catch (error) {
-    report.modelsError = String(error?.message ?? error);
-  }
-  if (model) {
-    try {
-      report.chat = await chatJson({ fetch, baseUrl, apiKey, model, temperature: 0.2, thinkingFields, system: PING_SYSTEM, user: '测试', compat });
-    } catch (error) {
-      report.chatError = String(error?.message ?? error);
+    const [beatsRes, drumsRes] = await Promise.allSettled([
+      folium.analysis.getBeats(song),
+      typeof folium.analysis.getDrums === 'function' ? folium.analysis.getDrums(song) : Promise.resolve(null),
+    ]);
+    const beats = beatsRes.status === 'fulfilled' ? beatsRes.value : null;
+    const drums = drumsRes.status === 'fulfilled' ? drumsRes.value : null;
+    const hasBeats = Array.isArray(beats?.times) && beats.times.length >= 2;
+    const hasDrums = Array.isArray(drums?.times) && drums.times.length > 0;
+    if (!hasBeats && !hasDrums) return null;
+
+    let bpm = 0;
+    let spanSeconds = 0;
+    if (hasBeats) {
+      const pulseFlags = beats.accents?.pulse;
+      const pulseTimes = Array.isArray(pulseFlags) && pulseFlags.length === beats.times.length
+        ? beats.times.filter((_, idx) => pulseFlags[idx])
+        : beats.times;
+      const baseTimes = pulseTimes.length >= 2 ? pulseTimes : beats.times;
+      spanSeconds = Math.max(1, baseTimes[baseTimes.length - 1] - baseTimes[0]);
+      const intervals = [];
+      for (let i = 1; i < baseTimes.length; i += 1) {
+        const dt = baseTimes[i] - baseTimes[i - 1];
+        if (dt >= 0.2 && dt <= 2.0) intervals.push(dt);
+      }
+      if (intervals.length > 0) {
+        const medianDt = percentileOf(intervals, 0.5);
+        if (medianDt > 0) bpm = Math.round(60 / medianDt);
+      }
+    } else if (hasDrums && drums.times.length >= 2) {
+      spanSeconds = Math.max(1, drums.times[drums.times.length - 1] - drums.times[0]);
     }
+
+    const impactArr = Array.isArray(beats?.accents?.impact) && beats.accents.impact.length > 0
+      ? beats.accents.impact
+      : (Array.isArray(beats?.strengths) && beats.strengths.length > 0 ? beats.strengths : (drums?.strengths ?? []));
+    const trackScale = Number(beats?.accents?.trackScale ?? 1) || 1;
+    const rawImpact = meanOf(impactArr);
+    const impact = clamp01(rawImpact * (beats?.accents?.impact ? trackScale : 1));
+    const p90 = clamp01(percentileOf(impactArr, 0.9) * (beats?.accents?.impact ? trackScale : 1));
+
+    const drumHitsPerSec = hasDrums && spanSeconds > 0 ? drums.times.length / spanSeconds : 0;
+    const lowShare = Array.isArray(beats?.accents?.low) && beats.accents.low.length > 0
+      ? meanOf(beats.accents.low)
+      : 0.45;
+    const bassDrive = clamp01(lowShare * 0.6 + Math.min(1, drumHitsPerSec / 3) * meanOf(drums?.strengths ?? [0.5]) * 0.4);
+
+    const rhythmicArr = beats?.accents?.rhythmic;
+    const rhythmicRatio = Array.isArray(rhythmicArr) && rhythmicArr.length > 0
+      ? rhythmicArr.filter(Boolean).length / rhythmicArr.length
+      : clamp01(hasDrums ? Math.min(1, drumHitsPerSec / 2) : 0.5);
+
+    let ph = 'm';
+    if ((bpm >= 122 && impact >= 0.52) || impact >= 0.68 || (drumHitsPerSec >= 1.8 && impact >= 0.5)) {
+      ph = 'd';
+    } else if ((bpm > 0 && bpm <= 82 && impact <= 0.35 && drumHitsPerSec <= 0.4) || (impact <= 0.25 && drumHitsPerSec <= 0.25)) {
+      ph = 's';
+    }
+    const paceHint = ph === 'd' ? 'dynamic' : (ph === 's' ? 'static' : 'medium');
+    const out = {
+      source: 'host-analysis',
+      bpm,
+      e: round2(impact),
+      b: round2(bassDrive),
+      d: round2(rhythmicRatio),
+      p: round2(p90),
+      ph,
+      paceHint,
+    };
+    out.summary = summarizeAudioFingerprint(out);
+    return out;
+  } catch {
+    return null;
   }
-  return report;
 };
-return { usageOf, chatJson, listModels, testConnection };
+
+/** Detects strong lyrics-vs-audio pace contradiction ("丧词炸曲" or "燃词静曲"). */
+const detectContradiction = (briefOrPace, audioFp) => {
+  const pace = typeof briefOrPace === 'string' ? briefOrPace : briefOrPace?.pace;
+  const ph = audioFp?.ph ?? (audioFp?.paceHint === 'dynamic' ? 'd' : (audioFp?.paceHint === 'static' ? 's' : null));
+  if (!pace || !ph) return false;
+  if (pace === 'static' && ph === 'd') return true;
+  if (pace === 'dynamic' && ph === 's') return true;
+  return false;
+};
+
+const createAudioProbe = ({ enabled = () => true, onFingerprintReady = null } = {}) => {
+  const accumulators = new Map(); // songKey -> stats
+  let activeKey = null;
+
+  const ensureAccumulator = (key, duration = 0) => {
+    if (!accumulators.has(key)) {
+      if (accumulators.size >= MAX_CACHED_ACCUMULATORS) {
+        const oldestKey = accumulators.keys().next().value;
+        accumulators.delete(oldestKey);
+      }
+      accumulators.set(key, {
+        key,
+        lastSampleTs: null,
+        samples: 0,
+        duration: Number(duration) || 0,
+        powerSum: 0,
+        bassSum: 0,
+        powers: [],
+        chorusSum: 0,
+        chorusCount: 0,
+        verseSum: 0,
+        verseCount: 0,
+        flushed: null,
+      });
+    }
+    const acc = accumulators.get(key);
+    if (Number(duration) > 0) acc.duration = Number(duration);
+    return acc;
+  };
+
+  const isReady = (acc) => {
+    if (!acc) return false;
+    const sampledSeconds = acc.samples * (SAMPLE_INTERVAL_MS / 1000);
+    if (sampledSeconds >= MIN_READY_SECONDS) return true;
+    if (acc.duration > 0 && sampledSeconds >= acc.duration * 0.5) return true;
+    return false;
+  };
+
+  const buildFingerprint = (acc) => {
+    if (!acc || acc.samples === 0) return null;
+    const e = round2(acc.powerSum / acc.samples);
+    const b = round2(acc.bassSum / acc.samples);
+    const p = round2(percentileOf(acc.powers, 0.9));
+    const dynRaw = acc.chorusCount >= 5 && acc.verseCount >= 5
+      ? Math.max(0, acc.chorusSum / acc.chorusCount - acc.verseSum / acc.verseCount)
+      : Math.max(0, p - e);
+    const d = round2(dynRaw);
+
+    let ph = 'm';
+    if ((e >= 0.52 && p >= 0.68) || (b >= 0.55 && p >= 0.62) || e >= 0.62) {
+      ph = 'd';
+    } else if (e <= 0.26 && p <= 0.42 && b <= 0.28) {
+      ph = 's';
+    }
+    return { e, b, d, p, ph };
+  };
+
+  const flushIfReady = (songKey = activeKey) => {
+    if (!songKey) return null;
+    const acc = accumulators.get(songKey);
+    if (!acc) return null;
+    if (acc.flushed) return acc.flushed;
+    if (!isReady(acc)) return null;
+    const fp = buildFingerprint(acc);
+    if (!fp) return null;
+    acc.flushed = fp;
+    onFingerprintReady?.(songKey, fp);
+    return fp;
+  };
+
+  const onSongChange = (song) => {
+    const nextKey = songKeyOf(song);
+    if (activeKey && activeKey !== nextKey) {
+      flushIfReady(activeKey);
+    }
+    activeKey = nextKey;
+    if (nextKey) ensureAccumulator(nextKey);
+  };
+
+  const onFrame = (ctx, timestamp = undefined) => {
+    if (!enabled() || !ctx || ctx.isPreview || ctx.staticMode) return false;
+    if (typeof ctx.isPaused === 'function' && ctx.isPaused()) return false;
+    const key = songKeyOf(ctx.song) ?? activeKey;
+    if (!key) return false;
+    activeKey = key;
+
+    const duration = typeof ctx.getDuration === 'function' ? ctx.getDuration() : 0;
+    const acc = ensureAccumulator(key, duration);
+    const ts = Number.isFinite(timestamp) ? timestamp : performance.now();
+    if (acc.lastSampleTs !== null && ts >= acc.lastSampleTs && ts - acc.lastSampleTs < SAMPLE_INTERVAL_MS) {
+      return false;
+    }
+    acc.lastSampleTs = ts;
+
+    if (acc.samples >= MAX_SAMPLES_PER_SONG) {
+      flushIfReady(key);
+      return false;
+    }
+
+    const power = clamp01(ctx.audio?.getPower?.() ?? 0);
+    const bands = ctx.audio?.getBands?.() ?? {};
+    const bassDrive = clamp01((Number(bands.bass) || 0) * 0.7 + (Number(bands.lowMid) || 0) * 0.3);
+
+    acc.samples += 1;
+    acc.powerSum += power;
+    acc.bassSum += bassDrive;
+    acc.powers.push(power);
+
+    const lineIdx = typeof ctx.getLineIndex === 'function' ? ctx.getLineIndex() : -1;
+    if (lineIdx >= 0 && Array.isArray(ctx.lines) && ctx.lines[lineIdx]) {
+      if (ctx.lines[lineIdx].isChorus) {
+        acc.chorusSum += power;
+        acc.chorusCount += 1;
+      } else {
+        acc.verseSum += power;
+        acc.verseCount += 1;
+      }
+    }
+
+    if (!acc.flushed && isReady(acc)) {
+      flushIfReady(key);
+    }
+    return true;
+  };
+
+  /** Invisible Folium `stageLayers` mount: zero DOM nodes, zero pointer capture. */
+  const mount = (container, ctx) => {
+    if (container?.style) container.style.pointerEvents = 'none';
+    const key = songKeyOf(ctx?.song);
+    if (key) {
+      activeKey = key;
+      const acc = ensureAccumulator(key, typeof ctx?.getDuration === 'function' ? ctx.getDuration() : 0);
+      acc.lastSampleTs = null; // allow immediate first sample on new mount clock
+    }
+    const stopFrame = ctx?.onFrame?.((ts) => onFrame(ctx, ts));
+    return () => {
+      if (typeof stopFrame === 'function') stopFrame();
+    };
+  };
+
+  const getLiveStatus = (songKey = activeKey) => {
+    const acc = songKey ? accumulators.get(songKey) : null;
+    if (!acc) return { collecting: false, sampledSeconds: 0, ready: false, fingerprint: null };
+    const sampledSeconds = Math.round(acc.samples * (SAMPLE_INTERVAL_MS / 1000) * 10) / 10;
+    return {
+      collecting: enabled() && !acc.flushed && acc.samples > 0,
+      sampledSeconds,
+      ready: Boolean(acc.flushed) || isReady(acc),
+      fingerprint: acc.flushed ?? (isReady(acc) ? buildFingerprint(acc) : null),
+    };
+  };
+
+  return {
+    mount,
+    onSongChange,
+    onFrame,
+    flushIfReady,
+    getLiveStatus,
+    detectContradiction,
+  };
+};
+return { summarizeAudioFingerprint, readHostAnalysis, detectContradiction, createAudioProbe };
 })();
 
 // ---- src/taste.mjs
@@ -1678,69 +3154,669 @@ const describeItem = (item, nameOf = (mode) => mode) => {
 return { TASTE_VERSION, TASTE_MAX, emptyTaste, normalizeTaste, briefPrint, similarity, addFeedback, modeScores, tasteBias, similarExamples, tasteSummary, describeItem };
 })();
 
+// ---- src/import.mjs
+const __import = (() => {
+// Painless legacy memory migration:
+//   - Picks a JSON file via `folium.ui.pickFile({ accept: 'any' })` + `fetch(picked.url)`
+//     with graceful fallback to `<input type="file">` on older hosts.
+//   - Parses both `song:<source>:<id>` (`lyric-ai-director-plus` / `all-mode-director`)
+//     and `decisions:<online?:><source>:<id>` (original `lyric-ai-director`).
+//   - Gap-fills into `store` without clobbering existing memories, strips uninstalled
+//     dead modes, resets imported manual picks to `locked: false`, and never throws
+//     on corrupted JSON.
+
+const { addFeedback, normalizeTaste } = __taste;
+
+const SONG_KEY_PREFIX = 'song:';
+const DECISION_KEY_PREFIX = 'decisions:';
+
+const safeJsonParse = (value) => {
+  if (typeof value !== 'string') return value;
+  try {
+    return JSON.parse(value.replace(/^\uFEFF/, '').trim());
+  } catch {
+    return null;
+  }
+};
+
+const stripOnlinePrefix = (rawKey) => String(rawKey ?? '').replace(/^online:/i, '').trim();
+
+const normalizeDecisionRecord = (raw) => {
+  const val = safeJsonParse(raw);
+  if (!val || typeof val !== 'object' || typeof val.mode !== 'string' || !val.mode) return null;
+  return {
+    mode: val.mode,
+    params: val.params && typeof val.params === 'object' ? val.params : {},
+    ...(val.fx && typeof val.fx === 'object' ? { fx: val.fx } : {}),
+    ...(typeof val.intensity === 'string' ? { intensity: val.intensity } : {}),
+    ...(typeof val.altMode === 'string' && val.altMode !== val.mode ? { altMode: val.altMode } : {}),
+    ...(val.altParams && typeof val.altParams === 'object' ? { altParams: val.altParams } : {}),
+    reason: String(val.reason ?? '').slice(0, 60),
+    confidence: Number(val.confidence) || 0.7,
+    at: Number(val.at) || Date.now(),
+  };
+};
+
+/** Parses raw JSON string or object from historical mod data files; returns `null` if malformed. */
+const parseLegacyData = (rawInput) => {
+  const parsedRoot = typeof rawInput === 'string' ? safeJsonParse(rawInput) : rawInput;
+  if (!parsedRoot || typeof parsedRoot !== 'object' || Array.isArray(parsedRoot)) return null;
+
+  const hasDirectKeys = Object.keys(parsedRoot).some(
+    (k) => k.startsWith(SONG_KEY_PREFIX) || k.startsWith(DECISION_KEY_PREFIX) || ['taste', 'modeProfiles', 'recent', 'recentModes', 'decisions'].includes(k),
+  );
+  const root = hasDirectKeys
+    ? parsedRoot
+    : (parsedRoot.data && typeof parsedRoot.data === 'object' && !Array.isArray(parsedRoot.data)
+      ? parsedRoot.data
+      : (parsedRoot.storage && typeof parsedRoot.storage === 'object' && !Array.isArray(parsedRoot.storage) ? parsedRoot.storage : parsedRoot));
+
+  const songs = {};
+
+  for (const [key, rawVal] of Object.entries(root)) {
+    if (key.startsWith(SONG_KEY_PREFIX)) {
+      const songKey = stripOnlinePrefix(key.slice(SONG_KEY_PREFIX.length));
+      const entry = safeJsonParse(rawVal);
+      if (!songKey || !entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+      const d = entry.d ? normalizeDecisionRecord(entry.d) : null;
+      const uRaw = safeJsonParse(entry.u);
+      const u = uRaw && typeof uRaw === 'object' && typeof uRaw.mode === 'string' && uRaw.mode
+        ? {
+          mode: uRaw.mode,
+          ...(uRaw.params && typeof uRaw.params === 'object' ? { params: uRaw.params } : {}),
+          ...(uRaw.fx && typeof uRaw.fx === 'object' ? { fx: uRaw.fx } : {}),
+          at: Number(uRaw.at) || Date.now(),
+        }
+        : null;
+      const b = entry.b && typeof entry.b === 'object' ? entry.b : null;
+      const a = entry.a && typeof entry.a === 'object' ? entry.a : null;
+      if (b || d || u || a) {
+        songs[songKey] = { ...(songs[songKey] ?? {}), ...(b ? { b } : {}), ...(d ? { d } : {}), ...(u ? { u } : {}), ...(a ? { a } : {}), locked: false };
+      }
+    } else if (key.startsWith(DECISION_KEY_PREFIX)) {
+      const songKey = stripOnlinePrefix(key.slice(DECISION_KEY_PREFIX.length));
+      const d = normalizeDecisionRecord(rawVal);
+      if (songKey && d && !songs[songKey]?.d) {
+        songs[songKey] = { ...(songs[songKey] ?? {}), d, locked: false };
+      }
+    } else if (key === 'decisions') {
+      const map = safeJsonParse(rawVal);
+      if (map && typeof map === 'object' && !Array.isArray(map)) {
+        for (const [subKey, subVal] of Object.entries(map)) {
+          const songKey = stripOnlinePrefix(subKey);
+          const d = normalizeDecisionRecord(subVal);
+          if (songKey && d && !songs[songKey]?.d) {
+            songs[songKey] = { ...(songs[songKey] ?? {}), d, locked: false };
+          }
+        }
+      }
+    }
+  }
+
+  const rawTaste = safeJsonParse(root.taste);
+  const taste = rawTaste && typeof rawTaste === 'object' && Array.isArray(rawTaste.items) ? rawTaste : null;
+
+  const rawProfiles = safeJsonParse(root.modeProfiles);
+  const modeProfiles = rawProfiles && typeof rawProfiles === 'object' && !Array.isArray(rawProfiles) ? rawProfiles : {};
+
+  const rawRecent = safeJsonParse(root.recentModes ?? root.recent);
+  const recent = Array.isArray(rawRecent) ? rawRecent.filter((m) => typeof m === 'string' && m) : [];
+
+  const rawStats = safeJsonParse(root.stats);
+  const stats = rawStats && typeof rawStats === 'object' && !Array.isArray(rawStats) ? rawStats : null;
+
+  return { songs, taste, modeProfiles, recent, stats };
+};
+
+const pickViaDomInput = () => new Promise((resolve) => {
+  if (typeof document === 'undefined') {
+    resolve({ ok: false, reason: 'unsupported' });
+    return;
+  }
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = '.json,application/json';
+  input.style.display = 'none';
+  let settled = false;
+  const finish = (res) => {
+    if (settled) return;
+    settled = true;
+    input.remove();
+    resolve(res);
+  };
+  input.addEventListener('change', async () => {
+    const file = input.files?.[0];
+    if (!file) {
+      finish({ ok: false, reason: 'cancelled' });
+      return;
+    }
+    try {
+      const raw = await file.text();
+      finish({ ok: true, raw, name: file.name });
+    } catch (error) {
+      finish({ ok: false, reason: String(error?.message ?? error) });
+    }
+  });
+  input.addEventListener('cancel', () => finish({ ok: false, reason: 'cancelled' }));
+  document.body?.appendChild(input);
+  input.click();
+});
+
+/** Opens file picker via Folium 2 `pickFile` (or DOM `<input type="file">` fallback) and reads text. */
+const pickAndReadLegacyFile = async (folium) => {
+  if (typeof folium?.ui?.pickFile === 'function') {
+    try {
+      const picked = await folium.ui.pickFile({ accept: 'any' });
+      if (!picked) return { ok: false, reason: 'cancelled' };
+      if (typeof globalThis.fetch === 'function' && picked.url) {
+        const res = await globalThis.fetch(picked.url);
+        const raw = await res.text();
+        return { ok: true, raw, name: picked.name ?? '' };
+      }
+      if (typeof folium?.net?.fetch === 'function' && picked.url) {
+        const res = await folium.net.fetch(picked.url, { method: 'GET' });
+        return { ok: true, raw: res.text(), name: picked.name ?? '' };
+      }
+      return { ok: false, reason: 'no-fetch' };
+    } catch (error) {
+      return { ok: false, reason: String(error?.message ?? error) };
+    }
+  }
+  return pickViaDomInput();
+};
+
+/** Gap-fills parsed legacy records into `store`, preserving existing data and dropping uninstalled modes. */
+const mergeLegacyIntoStore = async (store, parsed, liveModeIds = null) => {
+  const summary = { addedSongs: 0, skippedExisting: 0, skippedDead: 0, mergedTaste: 0, mergedProfiles: 0 };
+  if (!store || !parsed || typeof parsed !== 'object') return summary;
+
+  const liveSet = liveModeIds instanceof Set
+    ? liveModeIds
+    : (Array.isArray(liveModeIds) ? new Set(liveModeIds) : null);
+  const isLive = (modeId) => Boolean(modeId) && (!liveSet || liveSet.size === 0 || liveSet.has(modeId));
+
+  for (const [songKey, incoming] of Object.entries(parsed.songs ?? {})) {
+    const hadDecisionOrChoice = Boolean(incoming.d || incoming.u);
+    const validU = incoming.u?.mode && isLive(incoming.u.mode) ? incoming.u : null;
+    let validD = incoming.d?.mode && isLive(incoming.d.mode) ? { ...incoming.d } : null;
+    if (validD?.altMode && !isLive(validD.altMode)) {
+      delete validD.altMode;
+      delete validD.altParams;
+    }
+
+    if (hadDecisionOrChoice && !validU && !validD) {
+      summary.skippedDead += 1;
+      continue;
+    }
+
+    const existing = await store.getSong(songKey);
+    if (existing && (existing.d || existing.u)) {
+      if (!existing.b && incoming.b) await store.saveBrief(songKey, incoming.b);
+      if (!existing.a && incoming.a) await store.saveAudio(songKey, incoming.a);
+      summary.skippedExisting += 1;
+      continue;
+    }
+
+    let wrote = false;
+    if (!existing?.b && incoming.b) {
+      await store.saveBrief(songKey, incoming.b);
+      wrote = true;
+    }
+    if (validD) {
+      await store.saveDecision(songKey, validD);
+      wrote = true;
+    }
+    if (validU) {
+      await store.saveUserChoice(songKey, validU.mode, validU);
+      wrote = true;
+    }
+    if (!existing?.a && incoming.a) {
+      await store.saveAudio(songKey, incoming.a);
+    }
+    if (wrote) {
+      await store.setLocked(songKey, false);
+      summary.addedSongs += 1;
+    }
+  }
+
+  if (Array.isArray(parsed.taste?.items) && parsed.taste.items.length > 0) {
+    let curTaste = normalizeTaste(await store.getTaste());
+    const existingKeys = new Set(curTaste.items.map((item) => item.k));
+    for (const item of parsed.taste.items) {
+      if (!item?.k || existingKeys.has(item.k)) continue;
+      if (item.to && !isLive(item.to)) continue;
+      curTaste = addFeedback(curTaste, item);
+      existingKeys.add(item.k);
+      summary.mergedTaste += 1;
+    }
+    if (summary.mergedTaste > 0) await store.saveTaste(curTaste);
+  }
+
+  if (parsed.modeProfiles && typeof parsed.modeProfiles === 'object') {
+    const curProfiles = await store.getModeProfiles();
+    for (const [modeId, prof] of Object.entries(parsed.modeProfiles)) {
+      if (curProfiles[modeId] || !isLive(modeId)) continue;
+      curProfiles[modeId] = prof;
+      summary.mergedProfiles += 1;
+    }
+    if (summary.mergedProfiles > 0) await store.saveModeProfiles(curProfiles);
+  }
+
+  if (Array.isArray(parsed.recent) && parsed.recent.length > 0) {
+    const curRecent = await store.getRecentModes();
+    if (curRecent.length === 0) {
+      const liveRecent = parsed.recent.filter(isLive).slice(0, 4).reverse();
+      for (const modeId of liveRecent) await store.pushRecentMode(modeId);
+    }
+  }
+
+  return summary;
+};
+return { parseLegacyData, pickAndReadLegacyFile, mergeLegacyIntoStore };
+})();
+
+// ---- src/providers.mjs
+const __providers = (() => {
+// Endpoint presets for OpenAI-compatible chat APIs.
+
+const PROVIDERS = {
+  custom: { label: '自定义（填下面的接口地址）', url: '' },
+  openai: { label: 'OpenAI', url: 'https://api.openai.com/v1', thinking: 'reasoning_effort' },
+  deepseek: { label: 'DeepSeek 深度求索', url: 'https://api.deepseek.com', thinking: 'thinking' },
+  dashscope: { label: '阿里云百炼（通义千问）', url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', thinking: 'enable_thinking' },
+  zhipu: { label: '智谱 BigModel（GLM）', url: 'https://open.bigmodel.cn/api/paas/v4', thinking: 'thinking' },
+  moonshot: { label: '月之暗面 Kimi', url: 'https://api.moonshot.cn/v1' },
+  volcengine: { label: '火山方舟（豆包）', url: 'https://ark.cn-beijing.volces.com/api/v3', thinking: 'thinking' },
+  siliconflow: { label: '硅基流动 SiliconFlow', url: 'https://api.siliconflow.cn/v1', thinking: 'enable_thinking' },
+  openrouter: { label: 'OpenRouter', url: 'https://openrouter.ai/api/v1' },
+  gemini: { label: 'Google Gemini（OpenAI 兼容端点）', url: 'https://generativelanguage.googleapis.com/v1beta/openai', thinking: 'reasoning_effort' },
+  ollama: { label: 'Ollama（本机）', url: 'http://localhost:11434/v1', local: true },
+  lmstudio: { label: 'LM Studio（本机）', url: 'http://localhost:1234/v1', local: true },
+};
+
+/** The request fields each way of switching reasoning off sends. */
+const THINKING_OFF = {
+  thinking: { thinking: { type: 'disabled' } },
+  enable_thinking: { enable_thinking: false },
+  reasoning_effort: { reasoning_effort: 'low' },
+  reasoning_effort_none: { reasoning_effort: 'none' },
+  none: {},
+};
+
+const HOST_RULES = [
+  [/deepseek\.com/, 'thinking'],
+  [/bigmodel\.cn/, 'thinking'],
+  [/volces\.com/, 'thinking'],
+  [/dashscope|aliyuncs\.com/, 'enable_thinking'],
+  [/siliconflow/, 'enable_thinking'],
+  [/api\.openai\.com/, 'reasoning_effort'],
+  [/generativelanguage\.googleapis\.com/, 'reasoning_effort'],
+];
+
+const thinkingMethodFor = ({ method, provider, url }) => {
+  if (method && method !== 'auto') return method;
+  if (PROVIDERS[provider]?.thinking) return PROVIDERS[provider].thinking;
+  const host = String(url).toLowerCase();
+  return HOST_RULES.find(([pattern]) => pattern.test(host))?.[1] ?? 'none';
+};
+
+const baseUrlFor = ({ provider, baseUrl }) => String(baseUrl ?? '').trim() || PROVIDERS[provider]?.url || '';
+
+const isLocalUrl = (url) => /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)(:\d+)?(\/|$)/i.test(String(url).trim());
+
+const endpointUrl = (base, endpoint) => {
+  let url = String(base ?? '').trim();
+  if (!url) return null;
+  if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
+  const cut = url.search(/[?#]/);
+  const query = cut === -1 ? '' : url.slice(cut);
+  let path = (cut === -1 ? url : url.slice(0, cut)).replace(/\/+$/, '').replace(/\/(chat\/completions|models)$/i, '');
+  if (/^https?:\/\/[^/]+$/i.test(path)) path += '/v1';
+  return `${path}/${endpoint}${query}`;
+};
+return { PROVIDERS, THINKING_OFF, thinkingMethodFor, baseUrlFor, isLocalUrl, endpointUrl };
+})();
+
+// ---- src/llm.mjs
+const __llm = (() => {
+// OpenAI-compatible chat calls through `folium.net.fetch` (host-side, no CORS),
+// supporting adaptive optional-field negotiation (`reasoning_effort: 'none'` ->
+// `'low'` -> dropped, `max_tokens` -> `max_completion_tokens`, etc.) and
+// instant cancellation via `AbortSignal`.
+
+const { endpointUrl } = __providers;
+
+const TIMEOUT_MS = 45000;
+const MAX_TOKENS = 1200;
+const MAX_ATTEMPTS = 7;
+const OPTIONAL_FIELDS = ['response_format', 'thinking', 'enable_thinking', 'reasoning_effort', 'temperature'];
+
+const abortError = () => Object.assign(new Error('请求已取消'), { name: 'AbortError', aborted: true });
+
+const raceWithSignal = (promise, signal) => {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(abortError());
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(abortError());
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (val) => { signal.removeEventListener('abort', onAbort); resolve(val); },
+      (err) => { signal.removeEventListener('abort', onAbort); reject(err); },
+    );
+  });
+};
+
+const extractJson = (raw) => {
+  let text = String(raw ?? '').trim();
+  text = text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+  if (text.startsWith('```')) text = text.replace(/^```[a-zA-Z]*\s*/, '').replace(/\s*```$/, '').trim();
+  if (!text.startsWith('{')) {
+    const start = text.indexOf('{');
+    const end = text.lastIndexOf('}');
+    if (start !== -1 && end > start) text = text.slice(start, end + 1);
+  }
+  return JSON.parse(text);
+};
+
+const contentOf = (message) => {
+  const content = message?.content;
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) return content.map((part) => (typeof part === 'string' ? part : part?.text ?? '')).join('');
+  return '';
+};
+
+const usageOf = (usage) => ({
+  input: Number(usage?.prompt_tokens) || 0,
+  output: Number(usage?.completion_tokens) || 0,
+  cached: Number(usage?.prompt_cache_hit_tokens ?? usage?.prompt_tokens_details?.cached_tokens) || 0,
+  reasoning: Number(usage?.completion_tokens_details?.reasoning_tokens) || 0,
+});
+
+const redact = (text, apiKey) => String(text)
+  .split(apiKey || '\u0000').join('[已隐藏]')
+  .replace(/(Bearer\s+)[A-Za-z0-9._~+/-]{8,}/gi, '$1[已隐藏]')
+  .replace(/("?(?:api[_-]?key|authorization|token)"?\s*[:=]\s*"?)[^"\s,}]{8,}/gi, '$1[已隐藏]');
+
+const explainStatus = (status) => ({
+  401: '密钥无效或已过期',
+  402: '账户余额不足',
+  403: '没有权限使用这个模型或接口',
+  404: '地址或模型名不对（用“测试连接”看看可用的模型）',
+  429: '请求太频繁或额度用完了',
+}[status] ?? (status >= 500 ? '服务商那边出错了，稍后再试' : ''));
+
+const headersFor = (apiKey) => ({
+  'Content-Type': 'application/json',
+  ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+});
+
+const bodyFor = ({ model, temperature, thinkingFields, messages, system, user }, compat) => {
+  const msgList = Array.isArray(messages) && messages.length > 0
+    ? messages
+    : [{ role: 'system', content: system }, { role: 'user', content: user }];
+  const body = {
+    model,
+    messages: msgList,
+    temperature,
+    stream: false,
+    response_format: { type: 'json_object' },
+    ...thinkingFields,
+  };
+  if (compat.reasoningEffort && 'reasoning_effort' in body) {
+    body.reasoning_effort = compat.reasoningEffort;
+  }
+  body[compat.maxTokensField ?? 'max_tokens'] = MAX_TOKENS;
+  for (const field of compat.drop ?? []) delete body[field];
+  return body;
+};
+
+const nextCompat = (compat, body, errorText) => {
+  const text = errorText.toLowerCase();
+  if ((compat.maxTokensField ?? 'max_tokens') === 'max_tokens' && text.includes('max_tokens')) {
+    return { ...compat, maxTokensField: 'max_completion_tokens' };
+  }
+  if (
+    body.reasoning_effort === 'none'
+    && !compat.reasoningEffort
+    && (text.includes('none') || text.includes('invalid value') || text.includes('supported values'))
+    && !text.includes('unrecognized request argument')
+  ) {
+    return { ...compat, reasoningEffort: 'low' };
+  }
+  const named = OPTIONAL_FIELDS.find((field) => field in body && text.includes(field));
+  const field = named ?? OPTIONAL_FIELDS.find((name) => name in body);
+  if (!field) return null;
+  return { ...compat, drop: [...new Set([...(compat.drop ?? []), field])] };
+};
+
+const chatJson = async ({
+  fetch,
+  baseUrl,
+  apiKey,
+  model,
+  temperature,
+  thinkingFields = {},
+  messages = null,
+  system = '',
+  user = '',
+  compat: start = {},
+  signal = null,
+}) => {
+  if (signal?.aborted) throw abortError();
+  const url = endpointUrl(baseUrl, 'chat/completions');
+  if (!url) throw new Error('还没有选择服务商或填写接口地址');
+  if (!model) throw new Error('还没有填写模型名');
+  let compat = { drop: [], ...start };
+  const started = performance.now();
+
+  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
+    if (signal?.aborted) throw abortError();
+    const body = bodyFor({ model, temperature, thinkingFields, messages, system, user }, compat);
+    let response;
+    try {
+      const reqInit = {
+        method: 'POST',
+        headers: headersFor(apiKey),
+        body: JSON.stringify(body),
+        timeoutMs: TIMEOUT_MS,
+        ...(signal ? { signal } : {}),
+      };
+      response = await raceWithSignal(fetch(url, reqInit), signal);
+    } catch (error) {
+      if (error?.name === 'AbortError' || error?.aborted || signal?.aborted) throw abortError();
+      throw new Error(`连不上接口：${redact(error?.message ?? error, apiKey)}`);
+    }
+    if (response.ok) {
+      let data;
+      try {
+        data = response.json();
+      } catch {
+        throw new Error('接口返回的不是 JSON（地址可能填错了）');
+      }
+      const choice = data?.choices?.[0];
+      const text = contentOf(choice?.message);
+      const usage = usageOf(data?.usage);
+      const thought = Boolean(choice?.message?.reasoning_content || choice?.message?.reasoning || usage.reasoning > 0);
+      if (!text) {
+        throw new Error(choice?.finish_reason === 'length'
+          ? '回答被长度上限截断：这个模型可能在“思考”，在设置里换一种关闭思考的方式，或换个模型'
+          : '接口返回了空内容');
+      }
+      let json;
+      try {
+        json = extractJson(text);
+      } catch {
+        throw new Error(`模型没有按要求返回 JSON：${text.slice(0, 120)}`);
+      }
+      return { json, usage, ms: Math.round(performance.now() - started), thought, compat };
+    }
+    const errorText = (() => {
+      try {
+        return redact(response.text(), apiKey);
+      } catch {
+        return '';
+      }
+    })();
+    const retryable = response.status === 400 || response.status === 422;
+    const next = retryable ? nextCompat(compat, body, errorText) : null;
+    if (!next) {
+      const hint = explainStatus(response.status);
+      throw new Error(`接口返回 ${response.status}${hint ? `（${hint}）` : ''}：${errorText.slice(0, 240) || response.statusText}`);
+    }
+    compat = next;
+  }
+  throw new Error('接口一直拒绝请求，换个模型试试');
+};
+
+const listModels = async ({ fetch, baseUrl, apiKey }) => {
+  const url = endpointUrl(baseUrl, 'models');
+  if (!url) throw new Error('还没有选择服务商或填写接口地址');
+  const response = await fetch(url, { method: 'GET', headers: headersFor(apiKey), timeoutMs: 15000 });
+  if (!response.ok) {
+    const hint = explainStatus(response.status);
+    throw new Error(`获取模型列表失败 ${response.status}${hint ? `（${hint}）` : ''}`);
+  }
+  const data = response.json();
+  const list = Array.isArray(data?.data) ? data.data : (Array.isArray(data?.models) ? data.models : []);
+  return list.map((item) => (typeof item === 'string' ? item : item?.id ?? item?.name)).filter(Boolean).sort();
+};
+
+const PING_SYSTEM = '只输出一个 JSON 对象：{"ok": true, "word": "一个描述夜晚的中文词"}';
+
+const testConnection = async ({ fetch, baseUrl, apiKey, model, thinkingFields, compat }) => {
+  const report = { models: null, modelsError: null, modelListed: null, chat: null, chatError: null };
+  try {
+    report.models = await listModels({ fetch, baseUrl, apiKey });
+    report.modelListed = report.models.length === 0 ? null : report.models.includes(model);
+  } catch (error) {
+    report.modelsError = String(error?.message ?? error);
+  }
+  if (model) {
+    try {
+      report.chat = await chatJson({ fetch, baseUrl, apiKey, model, temperature: 0.2, thinkingFields, system: PING_SYSTEM, user: '测试', compat });
+    } catch (error) {
+      report.chatError = String(error?.message ?? error);
+    }
+  }
+  return report;
+};
+return { usageOf, chatJson, listModels, testConnection };
+})();
+
 // ---- src/director.mjs
 const __director = (() => {
-// The main flow: song changes -> memory or (brief -> local ranking -> decision)
-// -> apply at a safe moment. One `generation` per displayed song; work that
-// finishes after the song changed still lands in that song's memory but never
-// touches the player.
+// Dual-core AI lyric stage director state machine (v2.0.0):
+//   - Line-boundary `isSafeMoment` + 8s forced timeout fallback + `applyToken`
+//     decoupled from global `busy` (waiting for a gap never blocks buttons or prefetch).
+//   - Minimalist 3-state remembered-song anti-repeat routing (`locked` / preferred /
+//     0-cost slide to `altMode + altParams` or snapshot-reset local substitute).
+//   - Independent dimension yielding (`userOverrodeMode` vs `userOverrodeIntensity`).
+//   - Instant non-blocking `chooseMode` with `manualTuneEpoch` + `AbortController`.
+//   - Dual-layer audio perception (`folium.analysis` + `stageLayers` probe + post-listen `recal`).
+//   - Silent background batch recognition of unknown third-party mods (`describeMods`).
 
 const { buildSongContext, cleanLines, songKeyOf } = __song_context;
-const { BRIEF_SYSTEM, buildBriefUser, DECIDE_SYSTEM, buildDecideUser, TUNE_SYSTEM, buildTuneUser } = __prompts;
-const { rankModes } = __ranker;
+const { buildBriefMessages, parseBrief, buildDecideMessages, parseDecision, buildManualTuneMessages } = __prompts;
+const { rankModes, inferSongAxes, pickTopCandidates } = __ranker;
 const { sanitizeParams, sanitizeEffects } = __params;
-const { PROFILES } = __profiles;
+const { createModeCatalog } = __mode_catalog;
+const { readHostAnalysis, createAudioProbe, detectContradiction, summarizeAudioFingerprint } = __audio_probe;
+const { parseLegacyData, pickAndReadLegacyFile, mergeLegacyIntoStore } = __import;
 const { chatJson, testConnection } = __llm;
 const { addFeedback, briefPrint, describeItem, emptyTaste, normalizeTaste, similarExamples, tasteBias, tasteSummary } = __taste;
 const { baseUrlFor, isLocalUrl, thinkingMethodFor, THINKING_OFF } = __providers;
 
 const LYRICS_WAIT_MS = 5000;
-const USER_CHANGE_GRACE_MS = 2000; // host-side switches right after a song change are not the user
-const SAFE_POLL_MS = 200;
-const RECENT_MAX = 6;
+const DEFAULT_MAX_SAFE_WAIT_MS = 8000;
+const DEFAULT_USER_GRACE_MS = 2000;
+const DEFAULT_SETTLE_MS = 8000;
+const SAFE_POLL_MS = 120;
 const CACHED_PRICE_RATIO = 0.1;
-const SETTLE_MS = 8000; // a manual mode counts as taste once the user stays on it this long
+const DESCRIBE_BATCH_SIZE = 15;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/* Is `pos` (seconds) a moment where switching will not cut a sung line? M0: a
- * switch is a hard cut with a 90-270 ms hitch, so only before the first line or
- * inside a real gap between lines. */
+/**
+ * Line-boundary safe switch window:
+ *   - Untimed / instrumental tracks -> always safe.
+ *   - >= 0.3s before the first sung line, or >= the end of the last sung line -> safe.
+ *   - Any boundary window from `line[i].endTime` up to `line[i+1].startTime + 0.35s` -> safe.
+ *   - Middle of a sung line -> wait for next line boundary (up to 8s timeout).
+ */
 const isSafeMoment = (lines, pos) => {
-  const timed = lines.filter((line) => Number.isFinite(line.startTime) && Number.isFinite(line.endTime));
+  const timed = (Array.isArray(lines) ? lines : [])
+    .filter((line) => Number.isFinite(line?.startTime) && Number.isFinite(line?.endTime))
+    .sort((a, b) => a.startTime - b.startTime);
   if (timed.length === 0) return true;
-  if (pos < timed[0].startTime - 0.4) return true;
-  for (let i = 0; i < timed.length; i += 1) {
-    const line = timed[i];
-    const next = timed[i + 1];
-    if (pos >= line.startTime - 0.2 && pos < line.endTime + 0.2) return false;
-    if (next && pos >= line.endTime && pos < next.startTime) {
-      return next.startTime - line.endTime >= 1.5 && next.startTime - pos >= 0.8;
-    }
+  if (pos <= timed[0].startTime - 0.3) return true;
+  if (pos >= timed[timed.length - 1].endTime) return true;
+  for (let i = 0; i < timed.length - 1; i += 1) {
+    if (pos >= timed[i].endTime && pos <= timed[i + 1].startTime + 0.35) return true;
   }
-  return pos >= timed[timed.length - 1].endTime + 0.2;
+  return false;
 };
 
-const createDirector = ({ folium, host, store, settings, onChange }) => {
+const clampIntensityByAxes = (intensity, songAxes) => {
+  let val = ['calm', 'normal', 'chaotic'].includes(intensity) ? intensity : 'normal';
+  if ((songAxes.pace === 'static' || songAxes.valence === 'melancholic') && songAxes.pace !== 'dynamic' && val === 'chaotic') {
+    val = 'normal';
+  }
+  if (songAxes.pace === 'dynamic' && val === 'calm') {
+    val = 'normal';
+  }
+  return val;
+};
+
+const createDirector = ({
+  folium,
+  host,
+  store,
+  settings,
+  modeCatalog = null,
+  audioProbe = null,
+  onChange = null,
+  maxSafeWaitMs = DEFAULT_MAX_SAFE_WAIT_MS,
+  userChangeGraceMs = DEFAULT_USER_GRACE_MS,
+  settleMs = DEFAULT_SETTLE_MS,
+}) => {
   const log = folium.log;
+  const renderListeners = new Set();
+  const catalog = modeCatalog ?? createModeCatalog(store);
+
   let generation = 0;
+  let applyToken = 0;
+  let manualTuneEpoch = 0;
+  let manualTuneAbort = null;
+  let decideAbort = null;
   let disposed = false;
-  let current = null; // per displayed song
+
+  let current = null;
+  let next = null;
+  let busy = null;
+  let describingMods = false;
   let lastLyrics = { key: null, lines: [] };
   let lastTheme = { theme: null, at: 0 };
   let totals = { calls: 0, input: 0, output: 0, cached: 0, cost: 0 };
   let recentModes = [];
-  let busy = null; // promise of the decision in flight for `current`
-  let next = null; // the next song in the queue, prepared in the background
-  let taste = emptyTaste(); // M5: the user's feedback on past picks
+  let taste = emptyTaste();
+  let settleTimer = null;
+  let prepareTimer = null;
 
   const emit = () => {
     try {
       onChange?.();
     } catch (error) {
-      log.warn('面板刷新出错', { message: String(error?.message ?? error) });
+      log?.warn?.('面板刷新出错', { message: String(error?.message ?? error) });
+    }
+    for (const listener of renderListeners) {
+      try {
+        listener();
+      } catch (error) {
+        log?.warn?.('面板监听回调出错', { message: String(error?.message ?? error) });
+      }
     }
   };
+
   const setPhase = (target, phase, message = '') => {
     if (!target) return;
     target.phase = phase;
@@ -1748,15 +3824,46 @@ const createDirector = ({ folium, host, store, settings, onChange }) => {
     if (target === current || target === next) emit();
   };
 
+  const probe = audioProbe ?? createAudioProbe({
+    enabled: () => settings().audioProbe !== false,
+    onFingerprintReady: (songKey, fp) => {
+      (async () => {
+        await store.saveAudio(songKey, fp);
+        const entry = await store.getSong(songKey);
+        const briefPace = entry?.b ? inferSongAxes(entry.b, null).pace : null;
+        if (briefPace && detectContradiction(briefPace, fp)) {
+          const alreadyCalibrated = current?.key === songKey && current?.usedRealAudio;
+          if (!alreadyCalibrated) await store.setRecalibrate(songKey, true);
+        }
+        if (current?.key === songKey) {
+          current.audioFp = fp;
+          emit();
+        }
+      })().catch(() => {});
+    },
+  });
+
+  const syncCatalogModes = () => {
+    const modes = host.listModes();
+    catalog.syncLiveModes(modes);
+    return modes;
+  };
+
+  const nameOf = (modeId) => catalog.labelOf(modeId);
+  const pureMusicDetector = () => (typeof folium?.lyrics?.isPureMusicText === 'function' ? (t) => folium.lyrics.isPureMusicText(t) : null);
+  const beatFxOn = () => settings().beatFx !== false && ['on', 'cached'].includes(host.beatMode());
+
+  // ------------------------------------------------------------ accounting & LLM
+
   const costOf = (usage) => {
     const values = settings();
     const fresh = Math.max(0, usage.input - usage.cached);
     return (fresh * values.priceIn + usage.cached * values.priceIn * CACHED_PRICE_RATIO + usage.output * values.priceOut) / 1e6;
   };
 
-  const account = async (song, usage) => {
+  const account = async (songJob, usage) => {
     const cost = costOf(usage);
-    for (const target of [song?.usage, totals].filter(Boolean)) {
+    for (const target of [songJob?.usage, totals].filter(Boolean)) {
       target.calls += 1;
       target.input += usage.input;
       target.output += usage.output;
@@ -1766,8 +3873,6 @@ const createDirector = ({ folium, host, store, settings, onChange }) => {
     await store.set('stats', totals).catch(() => {});
   };
 
-  /* What the user configured, resolved: base URL, key, reasoning-off fields and
-   * the remembered field quirks of this endpoint + model. */
   const endpoint = async () => {
     const values = settings();
     const baseUrl = baseUrlFor(values);
@@ -1785,33 +3890,79 @@ const createDirector = ({ folium, host, store, settings, onChange }) => {
       temperature: values.temperature,
       thinkingFields: THINKING_OFF[method] ?? {},
       compatKey,
-      compat: (await store.get(compatKey)) ?? {},
+      compat: await store.getCompat(compatKey),
     };
   };
 
   const rememberCompat = async (config, compat) => {
-    if (JSON.stringify(compat) !== JSON.stringify(config.compat)) await store.set(config.compatKey, compat).catch(() => {});
+    if (JSON.stringify(compat) !== JSON.stringify(config.compat)) {
+      await store.saveCompat(config.compatKey, compat).catch(() => {});
+    }
   };
 
-  const callModel = async (target, system, user) => {
+  const callModelMessages = async (target, messages, signal = null) => {
     const config = await endpoint();
-    const result = await chatJson({ ...config, system, user });
+    const result = await chatJson({ ...config, messages, signal });
     await rememberCompat(config, result.compat);
-    if (result.thought) target.thought = true;
+    if (result.thought && target) target.thought = true;
     await account(target, result.usage);
     return result;
   };
 
-  /* Lyrics for `song`: the `lyrics.loaded` event when it came (or comes within
-   * LYRICS_WAIT_MS), else the lines on screen, else the online source through
-   * the public `omni.getLyrics`. The event alone is not enough: when the mod
-   * starts (or is set up) mid-song, that event has already gone by. */
+  // ------------------------------------------------------------ silent mod description
+
+  const redescribeMods = async ({ force = false, silent = false } = {}) => {
+    if (describingMods || disposed) return '正在认识模组中…';
+    const liveModes = syncCatalogModes();
+    if (force) await catalog.clearGeneratedProfiles();
+    const unknown = catalog.listUnprofiledModes(liveModes);
+    if (unknown.length === 0) return '当前安装的模组都已认识';
+
+    describingMods = true;
+    emit();
+    let recognized = 0;
+    try {
+      for (let i = 0; i < unknown.length; i += DESCRIBE_BATCH_SIZE) {
+        if (disposed) break;
+        const batch = unknown.slice(i, i + DESCRIBE_BATCH_SIZE);
+        const prompt = catalog.buildDescribePrompt(batch);
+        const { json } = await callModelMessages(null, [
+          { role: 'system', content: prompt.system },
+          { role: 'user', content: prompt.user },
+        ]);
+        const parsed = catalog.parseDescribeResponse(json, batch);
+        recognized += Object.keys(parsed).length;
+        if (Object.keys(parsed).length > 0) await catalog.saveGeneratedProfiles(parsed);
+      }
+      if (current?.brief) current.ranked = rankForPanel(current.brief, current.audioFp);
+      return `已认识 ${recognized} 个新模组`;
+    } catch (error) {
+      if (!silent) throw error;
+      log?.info?.('后台静默认识新模组跳过', { message: String(error?.message ?? error) });
+      return null;
+    } finally {
+      describingMods = false;
+      emit();
+    }
+  };
+
+  const maybeBackgroundDescribeMods = () => {
+    if (disposed || describingMods || settings().describeMods === false) return;
+    const unknown = catalog.listUnprofiledModes(syncCatalogModes());
+    if (unknown.length === 0) return;
+    endpoint()
+      .then(() => redescribeMods({ force: false, silent: true }))
+      .catch(() => {});
+  };
+
+  // ------------------------------------------------------------ lyrics & ranking helpers
+
   const lyricsFor = async (song, key, gen) => {
     const until = performance.now() + LYRICS_WAIT_MS;
     while (performance.now() < until) {
       if (gen !== generation || disposed) return null;
       if (lastLyrics.key === key) return lastLyrics.lines;
-      await sleep(150);
+      await sleep(120);
     }
     if (lastLyrics.key === key) return lastLyrics.lines;
     if (songKeyOf(folium.playback.getState().song) === key) {
@@ -1823,15 +3974,11 @@ const createDirector = ({ folium, host, store, settings, onChange }) => {
         const fetched = await folium.omni.getLyrics(song);
         if (fetched.lines.length > 0) return fetched.lines;
       } catch (error) {
-        log.info('在线歌词也拿不到，按无歌词处理', { message: String(error?.code ?? error?.message ?? error) });
+        log?.info?.('在线歌词也拿不到，按无歌词处理', { message: String(error?.code ?? error?.message ?? error) });
       }
     }
     return [];
   };
-
-  // ------------------------------------------------------------ taste (M5)
-
-  const nameOf = (mode) => PROFILES[mode]?.name ?? mode;
 
   const summaryText = () => {
     const { liked, disliked } = tasteSummary(taste);
@@ -1841,252 +3988,353 @@ const createDirector = ({ folium, host, store, settings, onChange }) => {
     return parts.join('；');
   };
 
-  /* Feedback on the song `target` shows. Only once it has a brief to compare
-   * later songs with; nothing is kept when the user turned learning off. */
   const remember = async (target, kind, { from = null, to = null } = {}) => {
     if (!settings().learnTaste || !target?.brief || !target.key) return false;
     taste = addFeedback(taste, { k: target.key, t: target.song?.title ?? '', ...briefPrint(target.brief), kind, from, to });
-    await store.set('taste', taste).catch(() => {});
+    await store.saveTaste(taste).catch(() => {});
     emit();
     return true;
   };
 
-  /* The AI's own pick for the song on screen, if what shows came from it. */
   const aiPickOf = (target) => (target?.decision && !['user-memory'].includes(target.decidedBy) ? target.decision.mode : null);
 
-  /* Manual switches settle before they count, so flicking through modes is not taste. */
-  let settleTimer = null;
+  const rankForPanel = (brief, audioFp = null) => {
+    if (!brief) return null;
+    const modes = syncCatalogModes();
+    const bias = settings().learnTaste && taste.items.length > 0 ? tasteBias(taste, briefPrint(brief)) : {};
+    return rankModes(brief, modes, {
+      profileOf: catalog.profileOf,
+      isModMode: catalog.isModMode,
+      recentModes,
+      tasteBiasMap: bias,
+      casting: catalog.getCasting(),
+      audioFp,
+    }).ranked;
+  };
+
+  // ------------------------------------------------------------ applying (decoupled from busy)
+
+  const applyNow = async (target, plan, { skipMode = false, initialMode = null } = {}) => {
+    const values = settings();
+    const modeInfo = host.infoOf(plan.mode);
+    if (!modeInfo) return { switched: false, written: {}, notes: [], fx: {}, intensityApplied: false };
+
+    const willWriteMode = !skipMode && !target?.userOverrodeMode;
+    const hasParams = Boolean(plan.params && Object.keys(plan.params).length > 0);
+    const willWriteParams = values.applyParams !== false && (hasParams || Boolean(plan.resetFromSnapshot));
+    const fxRaw = plan.fx ?? plan.beatEffects ?? {};
+    const willWriteFx = beatFxOn() && Object.keys(fxRaw).length > 0;
+    const intensityVal = plan.intensity ?? plan.animationIntensity ?? null;
+    const willWriteIntensity = values.adjustIntensity !== false
+      && !target?.userOverrodeIntensity
+      && ['calm', 'normal', 'chaotic'].includes(intensityVal)
+      && host.capabilities().animationIntensity;
+
+    await host.ensureLazySnapshot(store, {
+      mode: willWriteMode || Boolean(initialMode),
+      initialMode,
+      tuningMode: willWriteParams ? plan.mode : null,
+      fxIds: willWriteFx ? Object.keys(fxRaw) : [],
+      intensity: willWriteIntensity,
+    });
+
+    const switched = willWriteMode ? host.setMode(plan.mode) : false;
+
+    let written = {};
+    let notes = [];
+    if (willWriteParams) {
+      if (plan.resetFromSnapshot) {
+        const snap = await store.getSnapshot();
+        if (snap?.tunings?.[plan.mode]) {
+          ({ written, notes } = host.setParams(plan.mode, snap.tunings[plan.mode]));
+        }
+      } else if (hasParams) {
+        ({ written, notes } = host.setParams(plan.mode, plan.params));
+      }
+    }
+
+    let fx = {};
+    if (willWriteFx) {
+      fx = host.setBeatEffects(plan.mode, fxRaw);
+    }
+
+    let intensityApplied = false;
+    if (willWriteIntensity) {
+      intensityApplied = host.setAnimationIntensity(intensityVal);
+    }
+
+    recentModes = await store.pushRecentMode(plan.mode).catch(() => recentModes);
+    return { switched, written, notes, fx, intensityApplied };
+  };
+
+  const applyWhenSafe = async (gen, target, plan, phaseDone, { manual = false } = {}) => {
+    applyToken += 1;
+    const myToken = applyToken;
+    const rawLines = target.lines ?? (lastLyrics.key === target.key ? lastLyrics.lines : folium.lyrics.getLines());
+    const lines = cleanLines(rawLines, pureMusicDetector());
+    const deadline = performance.now() + maxSafeWaitMs;
+    let waited = false;
+
+    for (;;) {
+      if (disposed || gen !== generation || myToken !== applyToken) return false;
+      if (!manual && target.userOverrodeMode) return false;
+      if (manual && host.getMode() !== plan.mode) return false;
+
+      const { position, song, state } = folium.playback.getState();
+      if (!song) return false;
+
+      const wantIntensity = settings().adjustIntensity !== false && !target.userOverrodeIntensity
+        ? (plan.intensity ?? plan.animationIntensity ?? null)
+        : null;
+      if (!plan.resetFromSnapshot && host.shows(plan.mode, settings().applyParams !== false ? plan.params : null, beatFxOn() ? (plan.fx ?? plan.beatEffects) : null, wantIntensity)) {
+        break;
+      }
+      if (state !== 'playing' || isSafeMoment(lines, position) || performance.now() >= deadline) {
+        break;
+      }
+      if (!waited) {
+        waited = true;
+        setPhase(target, 'waiting-gap', '等句间空隙切换画面');
+      }
+      const remaining = deadline - performance.now();
+      await sleep(Math.min(SAFE_POLL_MS, Math.max(15, remaining)));
+    }
+
+    if (disposed || gen !== generation || myToken !== applyToken) return false;
+    if (!manual && target.userOverrodeMode) return false;
+    if (manual && host.getMode() !== plan.mode) return false;
+
+    const result = await applyNow(target, plan, { skipMode: manual });
+    target.applied = { mode: plan.mode, ...result };
+    setPhase(target, phaseDone, target.phase === 'waiting-gap' ? '' : target.message);
+    return true;
+  };
+
+  // ------------------------------------------------------------ manual tuning (epoch-cancellable)
+
+  const tuneManual = async (target, mode, epoch, signal, initialMode = null) => {
+    const values = settings();
+    const modeInfo = host.infoOf(mode);
+    if (initialMode) {
+      await host.ensureLazySnapshot(store, { mode: true, initialMode }).catch(() => {});
+    }
+    if (!values.applyParams || !target?.brief || !modeInfo) return null;
+    const tuningKeys = Object.keys(modeInfo.tuning ?? {});
+    const fxList = beatFxOn() ? host.listBeatEffects(mode) : [];
+    if (tuningKeys.length === 0 && fxList.length === 0) return null;
+
+    const gen = generation;
+    setPhase(target, 'tuning', `正在按这首歌调整 ${nameOf(mode)} 的参数`);
+    try {
+      const profile = catalog.profileOf(modeInfo);
+      const audioSummary = target.audioSummary || summarizeAudioFingerprint(target.audioFp);
+      const messages = buildManualTuneMessages(target.brief, modeInfo, profile, {
+        title: target.song?.title ?? '',
+        artist: target.song?.artist ?? '',
+        effects: fxList,
+        userHint: values.userHint,
+        audioSummary,
+      });
+      const { json } = await callModelMessages(target, messages, signal);
+
+      if (disposed || epoch !== manualTuneEpoch || target.userMode !== mode) return null;
+      const tuned = {
+        mode,
+        params: sanitizeParams(mode, json?.params, modeInfo.tuning),
+        fx: beatFxOn() ? sanitizeEffects(mode, json?.beatEffects ?? json?.effects, fxList) : {},
+        reason: typeof json?.reason === 'string' ? json.reason.slice(0, 60) : '',
+      };
+      target.tuned = tuned;
+      if (values.remember) await store.saveUserChoice(target.key, mode, tuned).catch(() => {});
+      if (gen === generation && epoch === manualTuneEpoch && host.getMode() === mode) {
+        await applyWhenSafe(gen, target, tuned, 'user', { manual: true });
+        if (epoch === manualTuneEpoch && target === current) {
+          setPhase(target, 'user', `已换成 ${nameOf(mode)}，参数已贴合本首歌`);
+        }
+      }
+      return tuned;
+    } catch (error) {
+      if (error?.name === 'AbortError' || error?.aborted || epoch !== manualTuneEpoch) return null;
+      log?.warn?.('手动换模式后调参失败', { message: String(error?.message ?? error) });
+      if (target === current && target.userMode === mode) {
+        setPhase(target, 'user', `已换成 ${nameOf(mode)}`);
+      }
+      return null;
+    }
+  };
+
   const settleSwitch = async (target) => {
     clearTimeout(settleTimer);
     settleTimer = null;
     if (!target?.userMode || target.tasteRecorded === target.userMode) return;
     const from = aiPickOf(target);
-    if (from === target.userMode) return; // looked around and came back
+    if (from === target.userMode) return;
     target.tasteRecorded = target.userMode;
     await remember(target, 'switch', { from, to: target.userMode });
-    if (target === current && host.currentMode() === target.userMode) await tuneManual(target, target.userMode);
+    if (target === current && host.getMode() === target.userMode) {
+      manualTuneEpoch += 1;
+      const myEpoch = manualTuneEpoch;
+      manualTuneAbort?.abort();
+      manualTuneAbort = new AbortController();
+      await tuneManual(target, target.userMode, myEpoch, manualTuneAbort.signal);
+    }
   };
 
-  /* The user picked `mode` by hand: the AI fills in its parameters (and beat
-   * effects) for this song from the brief, one step-2-sized call; they go out
-   * at a safe moment and are remembered with the user's choice. */
-  const tuneManual = async (target, mode) => {
+  // ------------------------------------------------------------ thinking (Step 1 + Step 2)
+
+  const think = async (job, {
+    song,
+    key,
+    lines,
+    durationSeconds,
+    theme,
+    entry = {},
+    force = false,
+    rebrief = false,
+    recalibrate = false,
+    persist = true,
+    recent = recentModes,
+    avoid = null,
+    signal = null,
+  }) => {
     const values = settings();
-    if (!values.applyParams || !target?.brief || !PROFILES[mode]) return null;
-    const effects = beatFxOn() ? host.listBeatEffects(mode) : [];
-    if (Object.keys(PROFILES[mode].knobs ?? {}).length === 0 && effects.length === 0) return null;
-    const gen = generation;
-    setPhase(target, 'tuning', `正在按这首歌给 ${nameOf(mode)} 调参数`);
-    try {
-      const { json } = await callModel(target, TUNE_SYSTEM, buildTuneUser({
-        brief: target.brief,
-        title: target.song.title,
-        artist: target.song.artist,
-        mode,
-        effects,
-        userHint: values.userHint,
-      }));
-      if (target.userMode !== mode) return null; // switched again meanwhile
-      const tuned = {
-        mode,
-        params: sanitizeParams(mode, json?.params),
-        fx: beatFxOn() ? sanitizeEffects(json?.effects, effects) : {},
-        reason: typeof json?.reason === 'string' ? json.reason : '',
-      };
-      target.tuned = tuned;
-      if (values.remember) await store.saveUserChoice(target.key, mode, tuned).catch(() => {});
-      if (gen === generation) await applyWhenSafe(gen, target, tuned, 'user', { manual: true });
-      setPhase(target, 'user', `你换成了 ${nameOf(mode)}，AI 已按这首歌调好参数`);
-      return tuned;
-    } catch (error) {
-      log.warn('手动换模式后调参数失败', { message: String(error?.message ?? error) });
-      setPhase(target, 'user', `你换成了 ${nameOf(mode)}（没能调参数：${String(error?.message ?? error)}）`);
-      return null;
-    }
-  };
+    const hostAudio = values.audioProbe !== false ? await readHostAnalysis(folium, song) : null;
+    const audioFp = hostAudio ?? entry?.a ?? null;
+    const audioSummary = hostAudio?.summary ?? summarizeAudioFingerprint(audioFp);
+    job.audioFp = audioFp;
+    job.audioSummary = audioSummary;
+    job.usedRealAudio = Boolean(audioFp);
 
-  /* Choices made by hand before M5 (song memory with both a pick and a user mode). */
-  const importPastChoices = async () => {
-    for (const key of (await store.keys()).slice().reverse()) {
-      const entry = await store.getSong(key);
-      if (!entry?.u?.mode || !entry.b) continue;
-      const from = entry.d?.mode && entry.d.mode !== entry.u.mode ? entry.d.mode : null;
-      taste = addFeedback(taste, { k: key, t: '', ...briefPrint(entry.b), kind: 'switch', from, to: entry.u.mode, at: entry.u.at });
-    }
-    await store.set('taste', taste).catch(() => {});
-  };
-
-  /* The local ranking of a remembered song, for the panel: no AI call. */
-  const rankForPanel = (brief) => {
-    if (!brief) return null;
-    const bias = settings().learnTaste && taste.items.length > 0 ? tasteBias(taste, briefPrint(brief)) : {};
-    return rankModes(brief, host.listModes().map((mode) => mode.id), bias).ranked;
-  };
-
-  // ------------------------------------------------------------ applying
-
-  const ensureSnapshot = async () => {
-    const existing = await store.get('snapshot');
-    const saved = host.snapshot();
-    if (!existing) {
-      if (saved) await store.set('snapshot', saved);
-    } else if (!existing.effects && saved?.effects) {
-      // Snapshots from before 0.5.0 never touched 智能动感; add it before the first effect write.
-      await store.set('snapshot', { ...existing, effects: saved.effects });
-    }
-  };
-
-  /* The AI sets beat effects only while 智能动感 plays and the user allows it. */
-  const beatFxOn = () => settings().beatFx && ['on', 'cached'].includes(host.beatMode());
-
-  const applyNow = async (decision) => {
-    await ensureSnapshot();
-    const switched = host.setMode(decision.mode);
-    let written = {};
-    let notes = [];
-    if (settings().applyParams && decision.params && Object.keys(decision.params).length > 0) {
-      ({ written, notes } = host.setParams(decision.mode, decision.params));
-    }
-    let fx = {};
-    if (beatFxOn() && decision.fx && Object.keys(decision.fx).length > 0) fx = host.setEffects(decision.mode, decision.fx);
-    recentModes = [decision.mode, ...recentModes.filter((mode) => mode !== decision.mode)].slice(0, RECENT_MAX);
-    await store.set('recent', recentModes).catch(() => {});
-    return { switched, written, notes, fx };
-  };
-
-  /* Waits for a moment that will not cut a sung line, then applies. Nothing to
-   * wait for when the player already shows this choice, or while it is paused
-   * (a switch on a still frame interrupts nothing). */
-  const applyWhenSafe = async (gen, target, decision, phaseDone, { manual = false } = {}) => {
-    const lines = cleanLines(target.lines ?? (lastLyrics.key === target.key ? lastLyrics.lines : folium.lyrics.getLines()));
-    let waited = false;
-    for (;;) {
-      if (gen !== generation || disposed || (target.userOverrode && !manual)) return false;
-      if (manual && host.currentMode() !== decision.mode) return false; // the user moved on
-      const { position, song, state } = folium.playback.getState();
-      if (!song) return false;
-      if (host.shows(decision.mode, settings().applyParams ? decision.params : null, beatFxOn() ? decision.fx : null)) break;
-      if (state !== 'playing' || isSafeMoment(lines, position)) break;
-      if (!waited) {
-        waited = true;
-        setPhase(target, 'waiting-gap', '等歌词空隙再切换，避免唱到一半换画面');
-      }
-      await sleep(SAFE_POLL_MS);
-    }
-    const result = await applyNow(decision);
-    target.applied = { mode: decision.mode, ...result };
-    setPhase(target, phaseDone);
-    return true;
-  };
-
-  // ------------------------------------------------------------ deciding
-
-  /*
-   * brief (cached per song) -> local ranking -> decision, for any song: the one
-   * on screen or the next one in the queue. `job` collects phase, usage and what
-   * was found, for the panel; nothing here touches the player.
-   */
-  const think = async (job, { song, key, lines, durationSeconds, theme, entry, force = false, rebrief = false, persist = true, recent = recentModes, avoid = null }) => {
-    const values = settings();
-    let brief = !rebrief ? entry.b : null;
+    let brief = !rebrief ? entry?.b : null;
     if (!brief) {
-      setPhase(job, 'briefing', '正在理解这首歌（第 1 步）');
-      const context = buildSongContext({ song, lines, durationSeconds, theme });
-      const { json } = await callModel(job, BRIEF_SYSTEM, buildBriefUser(context));
-      brief = store.compactBrief(json);
+      setPhase(job, 'briefing', '正在理解歌曲气质（第 1 步）');
+      const context = buildSongContext({
+        song,
+        lines,
+        durationSeconds,
+        theme,
+        isPureMusicText: pureMusicDetector(),
+        audioSummary,
+      });
+      const { json } = await callModelMessages(job, buildBriefMessages(context, audioSummary), signal);
+      brief = store.compactBrief(parseBrief(json));
       job.instrumental = context.instrumental;
-      // A brief written without lyrics is a guess; keep it for this play only.
       if (persist && !context.instrumental) await store.saveBrief(key, brief);
     }
     job.brief = brief;
 
-    // The evaluation scores the general judgement, so it leaves the user's taste out.
+    const liveModes = syncCatalogModes().filter((m) => m.id !== avoid);
+    const liveMap = new Map(liveModes.map((m) => [m.id, m]));
+    const casting = catalog.getCasting();
     const useTaste = persist && values.learnTaste && taste.items.length > 0;
     const print = briefPrint(brief);
-    const modes = host.listModes().filter((mode) => mode.id !== avoid);
-    const { ranked, unprofiled, decisive } = rankModes(brief, modes.map((mode) => mode.id), useTaste ? tasteBias(taste, print) : {});
+
+    const rankRes = rankModes(brief, liveModes, {
+      profileOf: catalog.profileOf,
+      isModMode: catalog.isModMode,
+      recentModes: recent,
+      tasteBiasMap: useTaste ? tasteBias(taste, print) : {},
+      casting,
+      audioFp,
+      excludeIds: avoid ? [avoid] : [],
+    });
+    const { ranked, guardRelaxed, songAxes, decisive } = rankRes;
     job.ranked = ranked;
+    job.guardRelaxed = guardRelaxed;
+
     const examples = useTaste ? similarExamples(taste, print, key) : [];
     job.tasteUsed = examples.length;
-    const top = ranked.slice(0, 3);
-    if (top.length === 0) throw new Error('没有可用的内置模式');
 
+    const topCandidates = pickTopCandidates(ranked, recent, 4).map((item) => ({
+      ...item,
+      modeInfo: liveMap.get(item.id) ?? null,
+    }));
+    if (topCandidates.length === 0) throw new Error('当前没有可用的歌词动画模式');
+
+    const validCandidateIds = new Set(ranked.map((item) => item.id));
     let decision;
-    if (values.economy && decisive && !force && !avoid) {
-      decision = { mode: top[0].id, params: {}, reason: '本地打分明显领先，省去第 2 步', confidence: brief.confidence };
+
+    if (values.economy && decisive && !force && !avoid && !recalibrate) {
+      const primary = topCandidates[0];
+      const alt = topCandidates.find((c) => c.id !== primary.id) ?? null;
+      decision = {
+        mode: primary.id,
+        params: {},
+        fx: {},
+        intensity: clampIntensityByAxes(songAxes.pace === 'dynamic' ? 'chaotic' : (songAxes.pace === 'static' ? 'calm' : 'normal'), songAxes),
+        altMode: alt?.id ?? null,
+        altParams: {},
+        reason: '本地匹配度遥遥领先，直接选定',
+        confidence: brief.confidence,
+      };
     } else {
-      setPhase(job, 'deciding', '正在挑选模式（第 2 步）');
+      setPhase(job, 'deciding', recalibrate ? '正在按实测听感校准舞台' : '正在挑选舞台与参数（第 2 步）');
       const effects = beatFxOn()
-        ? Object.fromEntries(top.map((item) => [item.id, host.listBeatEffects(item.id)]).filter(([, ids]) => ids.length > 0))
+        ? Object.fromEntries(
+          topCandidates
+            .map((item) => [item.id, host.listBeatEffects(item.id)])
+            .filter(([, list]) => list.length > 0),
+        )
         : {};
-      const others = [
-        ...ranked.slice(3).map((item) => ({ id: item.id, label: PROFILES[item.id].name })),
-        ...unprofiled.map((id) => ({ id, label: modes.find((mode) => mode.id === id)?.label ?? id })),
-      ];
-      const { json } = await callModel(job, DECIDE_SYSTEM, buildDecideUser({
-        brief,
-        title: song.title,
-        artist: song.artist,
-        candidates: top,
-        others,
-        previous: force ? null : (entry.d ?? null),
-        recentModes: recent.filter((mode) => modes.some((item) => item.id === mode)),
+      const topIdSet = new Set(topCandidates.map((c) => c.id));
+      const others = ranked
+        .filter((item) => !topIdSet.has(item.id))
+        .map((item) => ({ id: item.id, label: nameOf(item.id) }));
+
+      const messages = buildDecideMessages(brief, topCandidates, others, {
+        title: song?.title ?? '',
+        artist: song?.artist ?? '',
+        previous: force || recalibrate ? null : (entry?.d ?? null),
+        recentModes: recent.filter((id) => liveMap.has(id)),
         userHint: values.userHint,
         effects,
         taste: useTaste ? { summary: summaryText(), examples: examples.map((item) => describeItem(item, nameOf)) } : null,
         avoid: avoid ? `${avoid}（${nameOf(avoid)}）` : null,
-      }));
-      const validMode = modes.some((mode) => mode.id === json?.mode) ? json.mode : null;
-      if (!validMode) log.warn(`AI 选了不存在的模式「${json?.mode}」，改用本地第一名`);
-      const mode = validMode ?? top[0].id;
+        audioSummary,
+        guardRelaxed,
+      });
+      const { json } = await callModelMessages(job, messages, signal);
+      const parsed = parseDecision(json, validCandidateIds);
+      if (!parsed.mode) log?.warn?.(`AI 返回了不可用或被屏蔽的模式「${json?.mode}」，回退至硬护栏第一名`);
+
+      const mode = parsed.mode ?? topCandidates[0].id;
+      const modeInfo = liveMap.get(mode);
+      const fallbackAlt = topCandidates.find((c) => c.id !== mode)?.id ?? ranked.find((r) => r.id !== mode)?.id ?? null;
+      const altMode = parsed.altMode && parsed.altMode !== mode ? parsed.altMode : fallbackAlt;
+      const altInfo = altMode ? liveMap.get(altMode) : null;
+
+      let reason = parsed.reason;
+      if (guardRelaxed !== 'none' && reason && !reason.includes('放宽')) {
+        reason = `${reason}（可用模式较少，已放宽筛选）`.slice(0, 60);
+      }
+
       decision = {
         mode,
-        params: sanitizeParams(mode, json?.params),
-        fx: beatFxOn() ? sanitizeEffects(json?.effects, host.listBeatEffects(mode)) : {},
-        reason: typeof json?.reason === 'string' ? json.reason : '',
-        confidence: Number(json?.confidence) || 0,
+        params: sanitizeParams(mode, parsed.params, modeInfo?.tuning ?? {}),
+        fx: beatFxOn() ? sanitizeEffects(mode, parsed.beatEffects, host.listBeatEffects(mode)) : {},
+        intensity: clampIntensityByAxes(parsed.animationIntensity, songAxes),
+        ...(altMode ? { altMode } : {}),
+        ...(altMode ? { altParams: sanitizeParams(altMode, parsed.altParams, altInfo?.tuning ?? {}) } : {}),
+        reason,
+        confidence: parsed.confidence,
       };
     }
-    decision.top = top.map((item) => ({ id: item.id, score: item.score }));
+
     job.decision = decision;
-    // Instrumental tracks are not remembered: one guess should not stick forever.
-    if (persist && values.remember && !job.instrumental) await store.saveDecision(key, decision);
+    if (persist && values.remember && !job.instrumental) {
+      await store.saveDecision(key, decision);
+      if (entry?.recal) await store.setRecalibrate(key, false);
+    }
     return decision;
   };
 
-  const decide = async (gen, { force = false, rebrief = false, avoid = null } = {}) => {
-    const target = current;
-    const { song, key } = target;
-    const entry = (await store.getSong(key)) ?? {};
-    const lines = await lyricsFor(song, key, gen);
-    if (lines === null) return;
-    target.lines = lines;
-    const decision = await think(target, {
-      song,
-      key,
-      lines,
-      durationSeconds: folium.playback.getState().duration,
-      theme: lastTheme.at >= target.startedAt ? lastTheme.theme : null,
-      entry,
-      force,
-      rebrief,
-      avoid,
-    });
-    if (gen !== generation) return; // the answer went to memory; the player has moved on
-    target.decidedBy = 'ai';
-    await applyWhenSafe(gen, target, decision, 'applied');
-    folium.ui.toast(`AI 导演：${PROFILES[decision.mode]?.name ?? decision.mode}${decision.reason ? `——${decision.reason}` : ''}`);
-    prepareNext();
-  };
+  // ------------------------------------------------------------ active song & next song
 
-  // ------------------------------------------------------------ the next song
-
-  /* The song that plays after this one, as the queue and repeat mode say. */
   const nextSong = () => {
     const playback = folium.playback;
     if (typeof playback?.getQueue !== 'function') return null;
     const queue = playback.getQueue({ limit: 1 });
-    if (queue.kind === 'stage' || queue.currentIndex < 0 || queue.length === 0) return null;
+    if (!queue || queue.kind === 'stage' || queue.currentIndex < 0 || queue.length === 0) return null;
     const loop = playback.getLoopMode?.() ?? 'off';
     if (loop === 'one') return null;
     let index = queue.currentIndex + 1;
@@ -2094,21 +4342,14 @@ const createDirector = ({ folium, host, store, settings, onChange }) => {
       if (loop !== 'all') return null;
       index = 0;
     }
-    return playback.getQueue({ offset: index, limit: 1 }).items.find((item) => item.index === index)?.song ?? null;
+    return playback.getQueue({ offset: index, limit: 1 })?.items?.find((item) => item.index === index)?.song ?? null;
   };
 
-  let prepareTimer = null;
-  /* Debounced: queue edits and song changes arrive in bursts. */
   const prepareNext = (delayMs = 1500) => {
     clearTimeout(prepareTimer);
     prepareTimer = setTimeout(() => { prepare().catch(() => {}); }, delayMs);
   };
 
-  /*
-   * Decides the next song while this one plays and writes it to memory only, so
-   * the switch happens at the very start of that song (M1 field test: without
-   * it, a new song showed the previous song's mode for 10-20 s).
-   */
   const prepare = async () => {
     if (disposed) return;
     const values = settings();
@@ -2117,8 +4358,7 @@ const createDirector = ({ folium, host, store, settings, onChange }) => {
       emit();
       return;
     }
-    // Only once the song on screen is settled: never two jobs for the player at once.
-    if (!current || busy || !['applied', 'remembered', 'user-memory', 'user', 'idle'].includes(current.phase)) return;
+    if (!current || busy) return;
     const song = nextSong();
     const key = songKeyOf(song);
     if (!song || key === current.key) {
@@ -2127,6 +4367,7 @@ const createDirector = ({ folium, host, store, settings, onChange }) => {
       return;
     }
     if (next?.key === key && (next.promise || ['ready', 'remembered'].includes(next.phase))) return;
+
     const job = {
       song,
       key,
@@ -2137,25 +4378,30 @@ const createDirector = ({ folium, host, store, settings, onChange }) => {
     };
     next = job;
     const entry = (await store.getSong(key)) ?? {};
-    if (entry.d || entry.u) {
-      job.decision = entry.u ? { mode: entry.u.mode, params: entry.u.params ?? {}, fx: entry.u.fx ?? {}, reason: '你之前手动选的模式' } : entry.d;
-      setPhase(job, 'remembered', '已经记住了，切过去会直接套用');
+    if ((entry.d || entry.u) && !entry.recal) {
+      const pref = entry.u ? { mode: entry.u.mode, params: entry.u.params ?? {}, fx: entry.u.fx ?? {}, reason: '你之前选定的模式' } : entry.d;
+      job.decision = pref;
+      setPhase(job, 'remembered', '已记住，切歌时自动防撞套用');
       return;
     }
+
     job.promise = (async () => {
-      setPhase(job, 'fetching', '正在获取歌词');
-      let lyrics;
-      try {
-        lyrics = await folium.omni.getLyrics(song);
-      } catch (error) {
-        setPhase(job, 'skipped', error?.code === 'unsupported' ? '本地歌曲拿不到歌词，播放时再决定' : '拿不到歌词，播放时再决定');
-        return;
+      let lines = [];
+      if (!entry.b) {
+        setPhase(job, 'fetching', '正在获取下一首歌词');
+        let lyrics;
+        try {
+          lyrics = await folium.omni.getLyrics(song);
+        } catch (error) {
+          setPhase(job, 'skipped', error?.code === 'unsupported' ? '本地歌曲播放时再决定' : '暂未拿到歌词，播放时再决定');
+          return;
+        }
+        if (lyrics.isPureMusic || lyrics.lines.length === 0) {
+          setPhase(job, 'skipped', '纯音乐或无歌词，播放时再决定');
+          return;
+        }
+        lines = lyrics.lines;
       }
-      if (lyrics.isPureMusic || lyrics.lines.length === 0) {
-        setPhase(job, 'skipped', '纯音乐或没有歌词，播放时再决定');
-        return;
-      }
-      const lines = lyrics.lines;
       await think(job, {
         song,
         key,
@@ -2163,11 +4409,13 @@ const createDirector = ({ folium, host, store, settings, onChange }) => {
         durationSeconds: lines[lines.length - 1]?.endTime ?? 0,
         theme: null,
         entry,
+        recalibrate: Boolean(entry.recal),
+        recent: [current?.decision?.mode, ...recentModes].filter(Boolean).slice(0, 4),
       });
-      setPhase(job, 'ready', '已准备好，切过去会直接套用');
+      setPhase(job, 'ready', '已提前准备好，切过去直接套用');
     })()
       .catch((error) => {
-        log.warn('提前准备下一首失败', { message: String(error?.message ?? error) });
+        log?.warn?.('提前准备下一首失败', { message: String(error?.message ?? error) });
         setPhase(job, 'error', String(error?.message ?? error));
       })
       .finally(() => {
@@ -2177,23 +4425,149 @@ const createDirector = ({ folium, host, store, settings, onChange }) => {
     await job.promise;
   };
 
-  const run = (gen, options) => {
-    busy = decide(gen, options)
-      .catch((error) => {
-        log.warn('决策失败', { message: String(error?.message ?? error) });
-        if (gen !== generation) return;
-        setPhase(current, ['no-key', 'no-config'].includes(error?.code) ? error.code : 'error', String(error?.message ?? error));
+  const runDecision = (gen, options = {}) => {
+    decideAbort?.abort();
+    const controller = new AbortController();
+    decideAbort = controller;
+    const target = current;
+
+    const thinkingTask = (async () => {
+      const { song, key } = target;
+      const entry = (await store.getSong(key)) ?? {};
+      let lines = [];
+      if (!entry.b || options.rebrief) {
+        lines = await lyricsFor(song, key, gen);
+        if (lines === null) return null;
+      } else {
+        lines = lastLyrics.key === key ? lastLyrics.lines : folium.lyrics.getLines();
+      }
+      target.lines = lines;
+      return think(target, {
+        song,
+        key,
+        lines,
+        durationSeconds: folium.playback.getState().duration,
+        theme: lastTheme.at >= target.startedAt ? lastTheme.theme : null,
+        entry,
+        ...options,
+        signal: controller.signal,
+      });
+    })();
+
+    // `busy` ONLY covers the LLM thinking stage — released before `applyWhenSafe`!
+    const tracked = thinkingTask.finally(() => {
+      if (busy === tracked) busy = null;
+    });
+    busy = tracked;
+
+    return tracked
+      .then(async (decision) => {
+        if (!decision || gen !== generation || disposed) return;
+        target.decidedBy = options.recalibrate ? 'recalibrated' : 'ai';
+        prepareNext();
+        const applied = await applyWhenSafe(gen, target, decision, 'applied');
+        if (applied && gen === generation && !target.userOverrodeMode) {
+          folium.ui?.toast?.(`AI 导演：${nameOf(decision.mode)}${decision.reason ? `——${decision.reason}` : ''}`);
+        }
       })
-      .finally(() => { busy = null; });
-    return busy;
+      .catch((error) => {
+        if (error?.name === 'AbortError' || error?.aborted || gen !== generation) return;
+        log?.warn?.('决策失败', { message: String(error?.message ?? error) });
+        setPhase(target, ['no-key', 'no-config'].includes(error?.code) ? error.code : 'error', String(error?.message ?? error));
+      });
   };
 
-  // ------------------------------------------------------------ events
+  /** Minimalist 3-state remembered-song playback router (`locked` / `remembered` / `anti-repeat`). */
+  const routeRememberedSong = (entry, liveModes) => {
+    const liveMap = new Map(liveModes.map((m) => [m.id, m]));
+    const castingPrefs = catalog.getCasting().prefs ?? {};
+    const isUsable = (id, ignoreBan = false) => Boolean(id && liveMap.has(id) && (ignoreBan || castingPrefs[id]?.status !== 'ban'));
+
+    const locked = Boolean(entry.locked);
+    const base = entry.u
+      ? {
+        mode: entry.u.mode,
+        params: entry.u.params ?? {},
+        fx: entry.u.fx ?? {},
+        intensity: entry.u.intensity ?? entry.d?.intensity ?? 'normal',
+        altMode: entry.d?.altMode ?? (entry.d?.mode && entry.d.mode !== entry.u.mode ? entry.d.mode : null),
+        altParams: entry.d?.altMode ? (entry.d?.altParams ?? {}) : (entry.d?.mode !== entry.u.mode ? (entry.d?.params ?? {}) : {}),
+        reason: '你之前选定的模式',
+        confidence: 1,
+      }
+      : entry.d;
+
+    if (!base?.mode || !isUsable(base.mode, locked)) return null;
+
+    // State 1: Locked -> always play preferred mode, even if colliding
+    if (locked) {
+      return { plan: base, phase: 'locked', decidedBy: 'locked', swapped: false };
+    }
+
+    const lastPlayed = recentModes[0] ?? null;
+    // State 2: Unlocked and no collision with just-played song
+    if (!lastPlayed || base.mode !== lastPlayed) {
+      return {
+        plan: base,
+        phase: 'remembered',
+        decidedBy: entry.u ? 'user-memory' : 'memory',
+        swapped: false,
+      };
+    }
+
+    // State 3: Unlocked and colliding with just-played mode -> 0-cost slide!
+    if (base.altMode && base.altMode !== lastPlayed && isUsable(base.altMode, false)) {
+      const altInfo = liveMap.get(base.altMode);
+      return {
+        plan: {
+          mode: base.altMode,
+          params: sanitizeParams(base.altMode, base.altParams ?? {}, altInfo?.tuning ?? {}),
+          fx: {},
+          intensity: base.intensity,
+          reason: `防撞车，临时换了个同风格（原首选：${nameOf(base.mode)}）`,
+          confidence: base.confidence ?? 0.85,
+        },
+        phase: 'anti-repeat',
+        decidedBy: 'anti-repeat',
+        swapped: true,
+        primaryMode: base.mode,
+      };
+    }
+
+    const localCandidate = (current?.ranked ?? []).find((r) => r.id !== lastPlayed && isUsable(r.id, false))
+      ?? liveModes.find((m) => m.id !== lastPlayed && isUsable(m.id, false));
+    if (localCandidate) {
+      return {
+        plan: {
+          mode: localCandidate.id,
+          params: {},
+          resetFromSnapshot: true,
+          fx: {},
+          intensity: base.intensity,
+          reason: `防撞车，临时换了个同风格（原首选：${nameOf(base.mode)}）`,
+          confidence: base.confidence ?? 0.8,
+        },
+        phase: 'anti-repeat',
+        decidedBy: 'anti-repeat',
+        swapped: true,
+        primaryMode: base.mode,
+      };
+    }
+
+    return { plan: base, phase: 'remembered', decidedBy: 'memory', swapped: false };
+  };
+
+  // ------------------------------------------------------------ event handlers
 
   const onSong = async (song) => {
-    if (settleTimer) settleSwitch(current).catch(() => {}); // the song ends before the switch settled: it still counts
+    if (settleTimer) settleSwitch(current).catch(() => {});
+    decideAbort?.abort();
+    manualTuneAbort?.abort();
     generation += 1;
+    applyToken += 1;
     const gen = generation;
+
+    probe.onSongChange(song);
     const key = songKeyOf(song);
     current = song ? {
       song,
@@ -2201,85 +4575,335 @@ const createDirector = ({ folium, host, store, settings, onChange }) => {
       startedAt: performance.now(),
       phase: 'idle',
       message: '',
+      locked: false,
       usage: { calls: 0, input: 0, output: 0, cached: 0, cost: 0 },
-      userOverrode: false,
+      userOverrodeMode: false,
+      userOverrodeIntensity: false,
+      audioFp: null,
+      usedRealAudio: false,
+      antiRepeatSwapped: false,
     } : null;
-    if (!current) return emit();
-    if (!host.available()) return setPhase(current, 'error', '这个版本的 Folia 没有 folium.visualizer：需要 Folium 1.8 或更新');
 
-    // The next-song job may be working on this very song: wait for it rather than pay twice.
+    if (!current) {
+      emit();
+      return;
+    }
+    if (!host.available()) {
+      setPhase(current, 'error', '需要 Folia 0.8.0+（Folium 2 / 1.8+）的公开歌词舞台接口');
+      return;
+    }
+
+    recentModes = await store.getRecentModes();
+
     if (next?.key === key && next.promise) {
       setPhase(current, 'waiting-prepare', '这首歌正在提前准备中，马上好');
       await next.promise;
       if (gen !== generation) return;
     }
+
     const entry = await store.getSong(key);
     if (gen !== generation) return;
+
     current.brief = entry?.b ?? null;
-    current.ranked = rankForPanel(current.brief);
-    if (entry?.u && settings().remember) {
-      current.decision = { mode: entry.u.mode, params: entry.u.params ?? {}, fx: entry.u.fx ?? {}, reason: '你之前为这首歌手动选的模式', confidence: 1 };
-      current.decidedBy = 'user-memory';
-      await applyWhenSafe(gen, current, current.decision, 'user-memory');
-      prepareNext();
+    current.audioFp = entry?.a ?? null;
+    current.locked = Boolean(entry?.locked);
+    current.ranked = rankForPanel(current.brief, current.audioFp);
+
+    if (entry?.recal && entry?.b && settings().autoDecide) {
+      setPhase(current, 'deciding', '上次听完发现节奏反差，正在自动校准舞台');
+      await runDecision(gen, { recalibrate: true });
       return;
     }
-    if (entry?.d && settings().remember) {
-      current.decision = entry.d;
-      current.decidedBy = 'memory';
-      current.prepared = next?.key === key && next.phase === 'ready';
-      await applyWhenSafe(gen, current, entry.d, 'remembered');
-      prepareNext();
+
+    if ((entry?.u || entry?.d) && settings().remember) {
+      const liveModes = syncCatalogModes();
+      const routed = routeRememberedSong(entry, liveModes);
+      if (routed) {
+        current.decision = routed.plan;
+        current.decidedBy = routed.decidedBy;
+        current.antiRepeatSwapped = routed.swapped;
+        current.primaryMode = routed.primaryMode ?? routed.plan.mode;
+        current.prepared = next?.key === key && next.phase === 'ready';
+        prepareNext();
+        await applyWhenSafe(gen, current, routed.plan, routed.phase);
+        return;
+      }
+    }
+
+    if (!settings().autoDecide) {
+      setPhase(current, 'idle', '自动决策已关闭');
       return;
     }
-    if (!settings().autoDecide) return setPhase(current, 'idle', '自动决策已关闭');
     setPhase(current, 'waiting-lyrics', '等歌词加载');
-    run(gen, {});
+    await runDecision(gen, {});
   };
 
   const onModeChanged = (mode, origin) => {
     if (!current || host.isOwnWrite(origin)) return;
-    if (origin?.kind === 'mod') { // another mod took over: step back, but it is not the user's taste
-      current.userOverrode = true;
-      setPhase(current, 'user', `模组 ${origin.modId} 换成了 ${PROFILES[mode]?.name ?? mode}，本首不再自动切换`);
+    if (origin?.kind === 'mod') {
+      current.userOverrodeMode = true;
+      applyToken += 1;
+      setPhase(current, 'user', `模组 ${origin.modId} 切换到了 ${nameOf(mode)}，本首不再自动切模式`);
       return;
     }
-    if (performance.now() - current.startedAt < USER_CHANGE_GRACE_MS) return;
-    current.userOverrode = true;
+    if (performance.now() - current.startedAt < userChangeGraceMs) return;
+    current.userOverrodeMode = true;
     current.userMode = mode;
+    applyToken += 1;
+    store.pushRecentMode(mode).then((list) => { recentModes = list; }).catch(() => {});
     if (settings().remember) store.saveUserChoice(current.key, mode).catch(() => {});
-    setPhase(current, 'user', `你手动换成了 ${PROFILES[mode]?.name ?? mode}，本首不再自动切换`);
+    setPhase(current, 'user', `你手动换成了 ${nameOf(mode)}`);
     prepareNext();
     const target = current;
     clearTimeout(settleTimer);
-    settleTimer = setTimeout(() => { settleSwitch(target).catch(() => {}); }, SETTLE_MS);
+    settleTimer = setTimeout(() => { settleSwitch(target).catch(() => {}); }, settleMs);
+  };
+
+  const onAnimationIntensityChanged = (_intensity, origin) => {
+    if (!current || host.isOwnWrite(origin)) return;
+    if (performance.now() - current.startedAt < userChangeGraceMs && origin?.kind !== 'user') return;
+    // Independent dimension yielding: only stops overwriting intensity on this song!
+    current.userOverrodeIntensity = true;
+    emit();
+  };
+
+  const importPastChoices = async () => {
+    for (const key of (await store.keys()).slice().reverse()) {
+      const entry = await store.getSong(key);
+      if (!entry?.u?.mode || !entry.b) continue;
+      const from = entry.d?.mode && entry.d.mode !== entry.u.mode ? entry.d.mode : null;
+      taste = addFeedback(taste, { k: key, t: '', ...briefPrint(entry.b), kind: 'switch', from, to: entry.u.mode, at: entry.u.at });
+    }
+    await store.saveTaste(taste).catch(() => {});
+  };
+
+  // ------------------------------------------------------------ user actions
+
+  const decideNow = async ({ force = false, rebrief = false, avoid = null } = {}) => {
+    if (!current) return '现在没有在播放的歌';
+    if (busy) return '正在思考中，请稍候';
+    if (force && !rebrief && !avoid && aiPickOf(current)) {
+      await remember(current, 'redo', { from: aiPickOf(current) });
+    }
+    if (force) {
+      await store.forgetDecision(current.key);
+      current.locked = false;
+      current.userOverrodeMode = false;
+      current.userOverrodeIntensity = false;
+      current.userMode = null;
+    } else {
+      const entry = await store.getSong(current.key);
+      if (entry?.d || entry?.u) {
+        const routed = routeRememberedSong(entry, syncCatalogModes());
+        if (routed) {
+          current.decision = routed.plan;
+          await applyWhenSafe(generation, current, routed.plan, routed.phase);
+          return '已套用记住的选择';
+        }
+      }
+    }
+    await runDecision(generation, { force, rebrief, avoid });
+    return current.phase === 'applied' ? '已完成' : (current.message || current.phase);
+  };
+
+  const chooseMode = async (mode) => {
+    if (!current) return '现在没有在播放的歌';
+    const modeInfo = host.infoOf(mode);
+    if (!modeInfo) return `当前没有这个模式：${mode}`;
+
+    const target = current;
+    const from = aiPickOf(target);
+    const prevMode = host.getMode();
+
+    // Cancel any pending gap-wait, in-flight decision, or earlier manual tune immediately!
+    applyToken += 1;
+    decideAbort?.abort();
+    manualTuneAbort?.abort();
+    manualTuneEpoch += 1;
+    const myEpoch = manualTuneEpoch;
+    const controller = new AbortController();
+    manualTuneAbort = controller;
+
+    // Immediate synchronous mode switch (zero busy gating!)
+    host.setMode(mode);
+    clearTimeout(settleTimer);
+    settleTimer = null;
+    target.userOverrodeMode = true;
+    target.userMode = mode;
+    target.tasteRecorded = mode;
+    setPhase(target, 'user', `你换成了 ${nameOf(mode)}`);
+
+    recentModes = await store.pushRecentMode(mode).catch(() => recentModes);
+    if (settings().remember) await store.saveUserChoice(target.key, mode).catch(() => {});
+    if (from && from !== mode) await remember(target, 'switch', { from, to: mode });
+    prepareNext();
+
+    const tuned = await tuneManual(target, mode, myEpoch, controller.signal, prevMode);
+    if (myEpoch !== manualTuneEpoch) return `已换成 ${nameOf(mode)}`;
+    const notes = [];
+    if (tuned) notes.push('已按这首歌调好参数');
+    if (from && from !== mode && settings().learnTaste) notes.push('已记入口味');
+    return `已换成 ${nameOf(mode)}${notes.length ? `，${notes.join('，')}` : ''}`;
+  };
+
+  const toggleLockCurrent = async () => {
+    if (!current?.key) return '现在没有在播放的歌';
+    const nextLocked = !current.locked;
+    const entry = await store.getSong(current.key);
+    if (nextLocked && !entry?.u && !entry?.d) {
+      const curMode = current.userMode ?? current.decision?.mode ?? host.getMode();
+      if (curMode) await store.saveUserChoice(current.key, curMode);
+    }
+    await store.setLocked(current.key, nextLocked);
+    current.locked = nextLocked;
+    if (nextLocked) {
+      current.phase = 'locked';
+      current.message = '已锁定，连播也不会临时换走';
+    } else if (current.phase === 'locked') {
+      current.phase = 'remembered';
+      current.message = '已取消锁定，恢复防撞车保护';
+    }
+    emit();
+    return nextLocked ? '已锁定这首歌的模式' : '已取消锁定（仍保留首选记忆）';
+  };
+
+  const feedback = async (verdict) => {
+    if (!current?.decision && !current?.userMode) return '这首歌还没有选定模式';
+    if (busy) return '正在思考中，请稍候';
+    const mode = current.userMode ?? current.decision?.mode;
+    if (verdict === 'up') {
+      current.liked = mode;
+      return (await remember(current, 'up', { to: mode }))
+        ? `已记下：${nameOf(mode)} 适合这类歌`
+        : '没有记下（口味学习已关闭，或这首歌还没有简报）';
+    }
+    await remember(current, 'down', { from: mode });
+    await store.forgetDecision(current.key);
+    current.locked = false;
+    current.userOverrodeMode = false;
+    current.userMode = null;
+    await runDecision(generation, { force: true, avoid: mode });
+    return current.phase === 'applied' ? `已换成 ${nameOf(current.decision.mode)}` : (current.message || current.phase);
+  };
+
+  const setCastingPref = async (modeId, patch) => {
+    const cur = await store.getCasting();
+    const prev = cur.prefs[modeId] ?? {};
+    const nextPref = { ...prev, ...patch };
+    if (nextPref.status === 'normal') delete nextPref.status;
+    if (typeof nextPref.note === 'string') {
+      nextPref.note = nextPref.note.trim().slice(0, 80);
+      if (!nextPref.note) delete nextPref.note;
+    }
+    if (!nextPref.pace) delete nextPref.pace;
+    if (!nextPref.valence) delete nextPref.valence;
+
+    const nextPrefs = { ...cur.prefs };
+    if (Object.keys(nextPref).length === 0) delete nextPrefs[modeId];
+    else nextPrefs[modeId] = nextPref;
+
+    const saved = await store.saveCasting({ ...cur, prefs: nextPrefs });
+    catalog.setCasting(saved);
+    if (current?.brief) current.ranked = rankForPanel(current.brief, current.audioFp);
+    emit();
+    return '已更新选角偏好';
+  };
+
+  const setCastingStrategy = async (strategy) => {
+    const cur = await store.getCasting();
+    const saved = await store.saveCasting({ ...cur, strategy });
+    catalog.setCasting(saved);
+    if (current?.brief) current.ranked = rankForPanel(current.brief, current.audioFp);
+    emit();
+    return '已切换选角倾向';
+  };
+
+  const importLegacyData = async () => {
+    const picked = await pickAndReadLegacyFile(folium);
+    if (!picked.ok) {
+      return picked.reason === 'cancelled' ? '已取消导入' : `无法读取文件（${picked.reason}）`;
+    }
+    const parsed = parseLegacyData(picked.raw);
+    if (!parsed) return '文件格式不对或已损坏，未导入任何数据';
+    const liveIds = new Set(syncCatalogModes().map((m) => m.id));
+    const res = await mergeLegacyIntoStore(store, parsed, liveIds);
+    taste = normalizeTaste(await store.getTaste());
+    await catalog.init();
+    recentModes = await store.getRecentModes();
+    if (current?.brief) current.ranked = rankForPanel(current.brief, current.audioFp);
+    emit();
+    return `导入完成：补入 ${res.addedSongs} 首歌记忆`
+      + (res.mergedTaste ? `、${res.mergedTaste} 条口味` : '')
+      + (res.mergedProfiles ? `、${res.mergedProfiles} 个模组画像` : '')
+      + (res.skippedDead ? `（自动忽略 ${res.skippedDead} 首已卸载模式）` : '');
+  };
+
+  const restoreSnapshot = async () => {
+    const saved = await store.getSnapshot();
+    if (!saved) return '还没有改动过你的设置';
+    applyToken += 1;
+    await host.restore(saved);
+    await store.clearSnapshot();
+    if (current) {
+      current.userOverrodeMode = true;
+      current.userOverrodeIntensity = true;
+    }
+    emit();
+    return '已恢复原来的模式、参数与动效强度';
+  };
+
+  const getAudioBadgeState = () => {
+    if (!current) return 'lyrics-only';
+    if (current.audioFp || current.usedRealAudio) return 'calibrated';
+    const live = probe.getLiveStatus(current.key);
+    if (settings().audioProbe !== false && live.collecting) return 'listening';
+    return 'lyrics-only';
+  };
+
+  const stop = () => {
+    disposed = true;
+    generation += 1;
+    applyToken += 1;
+    decideAbort?.abort();
+    manualTuneAbort?.abort();
+    clearTimeout(prepareTimer);
+    clearTimeout(settleTimer);
   };
 
   return {
-    /** What the developer-only evaluator (src/evaluate.mjs) runs on. */
+    modeCatalog: catalog,
+    audioProbe: probe,
     forEvaluation: () => ({ think, endpoint, emit, isDisposed: () => disposed }),
+    onRender: (fn) => {
+      renderListeners.add(fn);
+      return () => renderListeners.delete(fn);
+    },
     start: async () => {
-      totals = { ...totals, ...((await store.get('stats')) ?? {}) };
-      recentModes = (await store.get('recent')) ?? [];
-      const storedTaste = await store.get('taste');
+      totals = await store.getStats();
+      recentModes = await store.getRecentModes();
+      await catalog.init();
+      syncCatalogModes();
+      const storedTaste = await store.getTaste();
       taste = normalizeTaste(storedTaste);
       if (storedTaste === undefined || storedTaste === null) await importPastChoices().catch(() => {});
       const lines = folium.lyrics.getLines();
       const { song } = folium.playback.getState();
       if (song && lines.length > 0) lastLyrics = { key: songKeyOf(song), lines };
+      maybeBackgroundDescribeMods();
       await onSong(song);
     },
-    onSongChanged: (song) => onSong(song).catch((error) => log.warn('换歌处理出错', { message: String(error?.message ?? error) })),
+    stop,
+    dispose: stop,
+    onSongChanged: (song) => onSong(song).catch((error) => log?.warn?.('换歌处理出错', { message: String(error?.message ?? error) })),
     onLyricsLoaded: (song, lines) => { lastLyrics = { key: songKeyOf(song), lines: lines ?? [] }; },
     onThemeChanged: (theme) => { lastTheme = { theme, at: performance.now() }; },
     onModeChanged,
-    /** The queue or repeat mode changed: the next song may be another one now. */
+    onAnimationIntensityChanged,
     onQueueChanged: () => prepareNext(),
-    /** A key or a setting was just saved: pick up where missing setup stopped this song. */
     onSetupChanged: () => {
-      if (['no-key', 'no-config'].includes(current?.phase) && !busy) run(generation, {});
+      maybeBackgroundDescribeMods();
+      if (['no-key', 'no-config'].includes(current?.phase) && !busy) runDecision(generation, {});
     },
-    /** "测试连接": model list + one tiny call, with the settings as they are now. */
     testConnection: async () => {
       const config = await endpoint().catch((error) => {
         if (error?.code === 'no-config' && !settings().model && baseUrlFor(settings())) return null;
@@ -2295,83 +4919,57 @@ const createDirector = ({ folium, host, store, settings, onChange }) => {
       if (config && report.chat) await rememberCompat(config, report.chat.compat);
       return report;
     },
-    /** Commands. `force` ignores the remembered pick; `rebrief` redoes step 1 too. */
-    decideNow: async ({ force = false, rebrief = false, avoid = null } = {}) => {
-      if (!current) return '现在没有在播放的歌';
-      if (busy) return '正在决策中，请稍候';
-      // "Pick again" on the AI's own pick, without saying why: a weak no.
-      if (force && !rebrief && !avoid && aiPickOf(current)) await remember(current, 'redo', { from: aiPickOf(current) });
-      if (force) {
-        await store.forgetDecision(current.key);
-        current.userOverrode = false;
-      } else {
-        const entry = await store.getSong(current.key);
-        if (entry?.d) {
-          await applyWhenSafe(generation, current, entry.d, 'remembered');
-          return '已套用记住的选择';
-        }
-      }
-      await run(generation, { force, rebrief, avoid });
-      return current.phase === 'applied' ? '已完成' : current.message || current.phase;
-    },
-    /** 👍 / 👎 on what shows now. 👎 also picks another mode for this song right away. */
-    feedback: async (verdict) => {
-      if (!current?.decision) return '这首歌还没有选择';
-      if (busy) return '正在决策中，请稍候';
-      const mode = current.userMode ?? current.decision.mode;
-      if (verdict === 'up') {
-        current.liked = mode;
-        return (await remember(current, 'up', { to: mode })) ? `已记下：${nameOf(mode)} 适合这类歌` : '没有记下（口味学习已关闭，或这首歌还没有简报）';
-      }
-      await remember(current, 'down', { from: mode });
-      await store.forgetDecision(current.key);
-      current.userOverrode = false;
-      current.userMode = null;
-      await run(generation, { force: true, avoid: mode });
-      return current.phase === 'applied' ? `已换成 ${nameOf(current.decision.mode)}` : current.message || current.phase;
-    },
-    /** The user picked `mode` in the panel: it shows at once, becomes this song's choice and a taste record. */
-    chooseMode: async (mode) => {
-      if (!current) return '现在没有在播放的歌';
-      if (busy) return '正在决策中，请稍候';
-      if (!host.listModes().some((item) => item.id === mode)) return `现在没有这个模式：${mode}`;
-      const target = current;
-      const from = aiPickOf(target);
-      await ensureSnapshot();
-      host.setMode(mode); // marked as our own write, so onModeChanged does not count it twice
-      clearTimeout(settleTimer);
-      settleTimer = null;
-      target.userOverrode = true;
-      target.userMode = mode;
-      target.tasteRecorded = mode;
-      if (settings().remember) await store.saveUserChoice(target.key, mode).catch(() => {});
-      if (from !== mode) await remember(target, 'switch', { from, to: mode });
-      setPhase(target, 'user', `你换成了 ${nameOf(mode)}，本首不再自动切换`);
-      prepareNext();
-      busy = tuneManual(target, mode).finally(() => { busy = null; });
-      const tuned = await busy;
-      const notes = [];
-      if (tuned) notes.push('AI 已按这首歌调好参数');
-      if (from && from !== mode && settings().learnTaste) notes.push('已记进口味');
-      return `已换成 ${nameOf(mode)}${notes.length ? `，${notes.join('，')}` : ''}`;
-    },
+    decideNow,
+    repickMode: () => decideNow({ force: true }),
+    rebriefSong: () => decideNow({ force: true, rebrief: true }),
+    chooseMode,
+    toggleLockCurrent,
+    feedback,
+    restoreSnapshot,
+    restore: restoreSnapshot,
+    redescribeMods: (opts) => redescribeMods({ force: true, ...opts }),
+    setCastingPref,
+    setCastingStrategy,
+    importLegacyData,
     getTaste: () => ({ items: taste.items, summary: summaryText() }),
     clearTaste: async () => {
       taste = emptyTaste();
-      await store.set('taste', taste);
+      await store.saveTaste(taste);
       emit();
       return '已清除口味记录';
     },
-    restore: async () => {
-      const saved = await store.get('snapshot');
-      if (!saved) return '还没有改动过你的设置';
-      await host.restore(saved);
-      await store.set('snapshot', null);
-      if (current) current.userOverrode = true; // do not switch again for this song
-      return '已恢复原来的模式与参数';
+    getState: () => {
+      const liveModes = syncCatalogModes();
+      const casting = catalog.getCasting();
+      const modes = liveModes.map((m) => {
+        const prof = catalog.profileOf(m);
+        const pref = casting.prefs?.[m.id] ?? {};
+        return {
+          id: m.id,
+          label: catalog.labelOf(m),
+          kind: m.kind,
+          source: prof.source,
+          baseSource: prof.baseSource ?? prof.source,
+          pace: prof.pace,
+          valence: prof.valence,
+          status: pref.status ?? 'normal',
+          note: pref.note ?? '',
+        };
+      });
+      return {
+        current: current ? { ...current, audioBadge: getAudioBadgeState() } : null,
+        next,
+        totals,
+        recentModes,
+        busy: Boolean(busy),
+        describingMods,
+        beat: host.beatMode(),
+        intensity: host.getAnimationIntensity(),
+        intensitySupported: host.capabilities().animationIntensity,
+        casting,
+        modes,
+      };
     },
-    getState: () => ({ current, next, totals, recentModes, beat: host.beatMode() }),
-    dispose: () => { disposed = true; generation += 1; clearTimeout(prepareTimer); clearTimeout(settleTimer); },
   };
 };
 return { isSafeMoment, createDirector };
@@ -2385,24 +4983,63 @@ return { createEvaluator };
 
 // ---- src/panel.mjs
 const __panel = (() => {
-// The "AI 导演" player panel tab: what the director is doing for the song on
-// screen, the brief, the ranking, the decision and what it cost.
+// Player panel tab ("AI 导演") — v2.0.0 plain-language UI & Casting Room.
+//   - Zero-drop click architecture: completely eliminates `ctx.every(1000)` polling;
+//     driven by `director.onRender` + `computeRenderSignature` diffing + module-level
+//     shared light poller active only during transient phases + pointer-hold deferral
+//     with a 2000 ms automatic release guard.
+//   - Plain-language UX: human-readable badges (`记忆命中` / `防撞车，临时换了个同风格` /
+//     `📌 已锁定`, `宁静/正常/狂热`, `已听过校准/听歌感知中/按歌词预判`), single lock toggle,
+//     and a default-collapsed "选角室 · 模组偏好" drawer.
 
 const { PROFILES } = __profiles;
 const { BEAT_EFFECTS } = __params;
 const { describeItem } = __taste;
 
+const POINTER_HOLD_MAX_MS = 2000;
+const SHARED_POLL_MS = 800;
+const TRANSIENT_PHASES = new Set([
+  'waiting-lyrics',
+  'briefing',
+  'deciding',
+  'waiting-gap',
+  'tuning',
+  'waiting-prepare',
+  'fetching',
+]);
+
+// Module-level shared light timer: active only while at least one mounted panel is in a transient phase.
+const activePollCallbacks = new Set();
+let sharedPollTimer = null;
+
+const syncSharedPoller = (callback, active) => {
+  if (active) activePollCallbacks.add(callback);
+  else activePollCallbacks.delete(callback);
+
+  if (activePollCallbacks.size > 0 && !sharedPollTimer) {
+    sharedPollTimer = setInterval(() => {
+      for (const fn of [...activePollCallbacks]) fn();
+    }, SHARED_POLL_MS);
+    sharedPollTimer.unref?.();
+  } else if (activePollCallbacks.size === 0 && sharedPollTimer) {
+    clearInterval(sharedPollTimer);
+    sharedPollTimer = null;
+  }
+};
+
 const PHASES = {
   idle: '空闲',
   'waiting-lyrics': '等歌词',
-  briefing: '理解歌曲中',
-  deciding: '挑选模式中',
-  'waiting-gap': '等歌词空隙',
+  briefing: '正在读歌词…',
+  deciding: '正在选模式…',
+  'waiting-gap': '等句间空隙',
   applied: '已应用',
   remembered: '记忆命中',
-  'user-memory': '沿用你的手动选择',
-  tuning: '调参数中',
-  user: '你已手动接管',
+  'user-memory': '记忆命中',
+  'anti-repeat': '防撞车，临时换了个同风格',
+  locked: '📌 已锁定',
+  tuning: '正在调参数…',
+  user: '你已手动切换',
   'no-key': '缺少密钥',
   'no-config': '还没设置好',
   'waiting-prepare': '提前准备中',
@@ -2412,69 +5049,180 @@ const PHASES = {
   error: '出错',
 };
 
+const INTENSITY_LABELS = {
+  calm: '动效：宁静',
+  normal: '动效：正常',
+  chaotic: '动效：狂热',
+};
+
+const AUDIO_BADGES = {
+  calibrated: '已听过校准',
+  listening: '听歌感知中',
+  'lyrics-only': '按歌词预判',
+};
+
+const SOURCE_BADGES = {
+  builtin: '内置',
+  curated: '精选',
+  ai: 'AI认识',
+  custom: 'AI认识',
+  unknown: '待认识',
+};
+
 const AXES = { motion: '运动', density: '密度', warmth: '温度', space: '纵深', story: '叙事' };
-const nameOf = (mode) => (PROFILES[mode] ? `${PROFILES[mode].name}（${mode}）` : mode);
 const pct = (value) => (typeof value === 'number' ? value.toFixed(2) : '—');
 
+/** Pure state fingerprint used to skip redundant DOM rebuilds when nothing visible changed. */
+const computeRenderSignature = (state, extra = {}) => {
+  const cur = state?.current;
+  const nxt = state?.next;
+  return JSON.stringify({
+    c: cur ? {
+      k: cur.key,
+      t: cur.song?.title,
+      a: cur.song?.artist,
+      p: cur.phase,
+      m: cur.message,
+      lk: Boolean(cur.locked),
+      ab: cur.audioBadge,
+      um: cur.userMode ?? null,
+      tn: cur.tuned ?? null,
+      d: cur.decision ? {
+        mode: cur.decision.mode,
+        params: cur.decision.params,
+        fx: cur.decision.fx,
+        it: cur.decision.intensity,
+        r: cur.decision.reason,
+        cf: cur.decision.confidence,
+      } : null,
+      ap: cur.applied ?? null,
+      br: cur.brief ? { s: cur.brief.summary, md: cur.brief.mood, tg: cur.brief.tags, v: cur.brief.visual, kn: cur.brief.known, cf: cur.brief.confidence } : null,
+      rk: (cur.ranked ?? []).slice(0, 5).map((r) => [r.id, r.score]),
+      u: cur.usage,
+      th: Boolean(cur.thought),
+      pr: Boolean(cur.prepared),
+      tu: cur.tasteUsed ?? 0,
+    } : null,
+    n: nxt ? { k: nxt.key, t: nxt.song?.title, p: nxt.phase, m: nxt.message, dm: nxt.decision?.mode, dr: nxt.decision?.reason, u: nxt.usage } : null,
+    tot: state?.totals,
+    dm: Boolean(state?.describingMods),
+    bt: state?.beat,
+    it: state?.intensity,
+    cs: state?.casting,
+    md: (state?.modes ?? []).map((m) => [m.id, m.label, m.source, m.status, m.note, m.pace, m.valence]),
+    ex: extra,
+  });
+};
+
+const formatFxEntry = (id, value) => {
+  const title = BEAT_EFFECTS[id]?.zh ?? id;
+  if (!value?.on) return `${title} 关`;
+  if (value.parts && Object.keys(value.parts).length > 0) {
+    const partsText = Object.entries(value.parts).map(([k, v]) => `${k}:${v}`).join('/');
+    return `${title} 开(${partsText})`;
+  }
+  return `${title} 开 ${value.strength ?? ''}`.trim();
+};
+
 const CSS = `
-  .ad { font: 13px/1.55 system-ui, sans-serif; padding: 12px; color: inherit; }
-  .ad h3 { font-size: 13px; margin: 14px 0 4px; opacity: 0.75; font-weight: 600; }
-  .ad .song { font-size: 15px; font-weight: 600; }
-  .ad .badge { display: inline-block; padding: 1px 8px; border-radius: 10px; border: 1px solid currentColor; font-size: 12px; margin-right: 6px; }
-  .ad .muted { opacity: 0.6; font-size: 12px; }
-  .ad .err { color: #ff8a80; }
-  .ad .mode { font-size: 16px; font-weight: 600; }
-  .ad .row { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+  .ad { font: 13px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; padding: 12px; color: inherit; font-variant-numeric: tabular-nums; }
+  .ad h3 { font-size: 13px; margin: 14px 0 6px; opacity: 0.78; font-weight: 600; letter-spacing: -0.01em; }
+  .ad .song { font-size: 15px; font-weight: 600; letter-spacing: -0.02em; margin-bottom: 4px; }
+  .ad .status-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 4px 0 8px; }
+  .ad .badge { display: inline-block; padding: 1px 8px; border-radius: 999px; border: 1px solid currentColor; font-size: 12px; opacity: 0.9; }
+  .ad .tag-soft { font-size: 12px; opacity: 0.72; }
+  .ad .muted { opacity: 0.62; font-size: 12px; }
+  .ad .err { color: #ff8a80; font-size: 12px; }
+  .ad .warn { color: #ffcc80; font-size: 12px; margin: 4px 0; }
+  .ad .mode { font-size: 15px; font-weight: 600; margin: 2px 0; }
+  .ad .row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 8px 0; }
   .ad button { font: inherit; font-size: 12px; padding: 4px 10px; border-radius: 6px; cursor: pointer;
-    border: 1px solid currentColor; background: transparent; color: inherit; opacity: 0.85; white-space: nowrap; }
+    border: 1px solid currentColor; background: transparent; color: inherit; opacity: 0.84; white-space: nowrap;
+    transition: opacity 160ms cubic-bezier(0.22, 1, 0.36, 1), transform 160ms cubic-bezier(0.22, 1, 0.36, 1); }
   .ad button:hover { opacity: 1; }
+  .ad button.active { opacity: 1; font-weight: 600; background: rgba(128, 128, 128, 0.18); }
+  .ad .seg { display: inline-flex; border: 1px solid currentColor; border-radius: 6px; overflow: hidden; }
+  .ad .seg button { border: 0; border-right: 1px solid rgba(128, 128, 128, 0.35); border-radius: 0; padding: 3px 8px; }
+  .ad .seg button:last-child { border-right: 0; }
   .ad table { border-collapse: collapse; width: 100%; font-size: 12px; }
-  .ad td { padding: 2px 4px; vertical-align: top; }
+  .ad td { padding: 3px 4px; vertical-align: middle; }
+  .ad .divider { border-top: 1px solid rgba(128, 128, 128, 0.22); margin: 12px 0; }
   .ad .guide { border: 1px dashed currentColor; border-radius: 8px; padding: 8px 10px; margin: 8px 0; font-size: 12px; }
   .ad .guide ol { margin: 4px 0 0 18px; padding: 0; }
   .ad .test { white-space: pre-wrap; font-size: 12px; margin: 6px 0; }
-  .ad .warn { color: #ffcc80; font-size: 12px; }
-  .ad .bar { display: inline-block; height: 6px; border-radius: 3px; background: currentColor; opacity: 0.6; vertical-align: middle; }
+  .ad .bar { display: inline-block; height: 6px; border-radius: 3px; background: currentColor; opacity: 0.58; vertical-align: middle; }
+  .ad details.casting { margin-top: 12px; border-top: 1px solid rgba(128, 128, 128, 0.24); padding-top: 8px; }
+  .ad details.casting > summary { cursor: pointer; font-size: 13px; font-weight: 600; user-select: none; padding: 2px 0; }
+  .ad .cast-item { padding: 6px 0; border-bottom: 1px solid rgba(128, 128, 128, 0.14); }
+  .ad .cast-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+  .ad .cast-note { margin-top: 6px; display: flex; flex-direction: column; gap: 6px; }
+  .ad input[type="text"], .ad select { font: inherit; font-size: 12px; padding: 4px 8px; border-radius: 5px;
+    border: 1px solid rgba(128, 128, 128, 0.5); background: transparent; color: inherit; }
+  @media (prefers-reduced-motion: reduce) { .ad button { transition: none; } }
 `;
 
-const mountPanel = (container, ctx, { director, evaluator, folium, settings, onRender }) => {
+const mountPanel = (container, ctx, arg3, arg4 = null) => {
+  const deps = typeof arg3?.getState === 'function'
+    ? { director: arg3, host: arg4, evaluator: null, settings: () => ({ learnTaste: true, beatFx: true, priceIn: 0, priceOut: 0, currency: '¥', devTools: false }) }
+    : (arg3 ?? {});
+  const { director, evaluator = null, settings = () => ({ learnTaste: true, beatFx: true, priceIn: 0, priceOut: 0, currency: '¥', devTools: false }) } = deps;
+
+  const doc = container?.ownerDocument ?? globalThis.document;
+  const el = (tag, text, cls) => {
+    const node = doc.createElement(tag);
+    if (text !== undefined && text !== '') node.textContent = text;
+    if (cls) node.className = cls;
+    return node;
+  };
+
   const money = (value) => {
-    const { priceIn, priceOut, currency } = settings();
+    const { priceIn = 0, priceOut = 0, currency = '¥' } = settings();
     return priceIn + priceOut > 0 ? `，约 ${currency}${(value ?? 0).toFixed(4)}` : '';
   };
-  const style = document.createElement('style');
-  style.textContent = CSS;
-  const root = document.createElement('div');
-  root.className = 'ad';
-  const view = document.createElement('div');
-  const actions = document.createElement('div');
-  actions.className = 'row';
-  const result = document.createElement('div');
-  result.className = 'muted';
-  const testOut = document.createElement('div');
-  testOut.className = 'test';
-  const evalBox = document.createElement('div');
-  root.append(view, actions, result, testOut, evalBox);
+
+  const style = el('style', CSS);
+  const root = el('div', '', 'ad');
+  const view = el('div');
+  const actions = el('div', '', 'row');
+  const result = el('div', '', 'muted');
+  const testOut = el('div', '', 'test');
+  const castingDetails = el('details', '', 'casting');
+  const castingSummary = el('summary', '选角室 · 模组偏好');
+  const castingBody = el('div');
+  castingDetails.append(castingSummary, castingBody);
+  const tasteBox = el('div');
+  const evalBox = el('div');
+
+  root.append(view, actions, result, testOut, castingDetails, tasteBox, evalBox);
   container.append(style, root);
 
-  const button = (label, run) => {
-    const node = document.createElement('button');
-    node.textContent = label;
+  let disposed = false;
+  let pointerHeld = false;
+  let pointerGuardTimer = null;
+  let deferredRender = false;
+  let lastSignature = '';
+  let expandedNoteModeId = null;
+
+  const button = (label, run, cls = '') => {
+    const node = el('button', label, cls);
+    node.type = 'button';
     node.addEventListener('click', async () => {
       result.textContent = '进行中…';
       try {
-        result.textContent = String(await run());
+        const msg = await run();
+        result.textContent = msg ? String(msg) : '';
       } catch (error) {
         result.textContent = `出错：${error?.message ?? error}`;
       }
     });
     return node;
   };
+
   actions.append(
     button('为这首歌决策', () => director.decideNow()),
     button('重新挑选模式', () => director.decideNow({ force: true })),
     button('重新理解整首歌', () => director.decideNow({ force: true, rebrief: true })),
-    button('恢复原来的设置', () => director.restore()),
+    button('恢复原来的设置', () => (director.restoreSnapshot ? director.restoreSnapshot() : director.restore())),
     button('测试连接', async () => {
       testOut.textContent = '测试中…';
       const report = await director.testConnection();
@@ -2488,7 +5236,7 @@ const mountPanel = (container, ctx, { director, evaluator, folium, settings, onR
       if (report.chat) {
         lines.push(`对话测试：成功，${report.chat.ms} ms，${report.chat.usage.input + report.chat.usage.output} token`);
         if (report.chat.thought) lines.push('⚠ 模型在“思考”：更贵也更慢。到设置里换一种“关闭思考”的方式，或换个不带思考的模型');
-        if ((report.chat.compat.drop ?? []).length > 0) lines.push(`已自动适配：这个接口不支持 ${report.chat.compat.drop.join('、')}`);
+        if ((report.chat.compat?.drop ?? []).length > 0) lines.push(`已自动适配：这个接口不支持 ${report.chat.compat.drop.join('、')}`);
       } else if (report.chatError) {
         lines.push(`对话测试：失败——${report.chatError}`);
       } else {
@@ -2499,193 +5247,128 @@ const mountPanel = (container, ctx, { director, evaluator, folium, settings, onR
     }),
   );
 
-
-  const el = (tag, text, cls) => {
-    const node = document.createElement(tag);
-    if (text !== undefined) node.textContent = text;
-    if (cls) node.className = cls;
-    return node;
+  const labelForMode = (modeId, modesList = []) => {
+    const hit = modesList.find((m) => m.id === modeId);
+    if (hit?.label && hit.label !== modeId) return `${hit.label}（${modeId}）`;
+    if (PROFILES[modeId]) return `${PROFILES[modeId].name}（${modeId}）`;
+    return modeId;
   };
 
-  const render = () => {
-    const { current, next, totals, beat } = director.getState();
-    view.replaceChildren();
-    const values = settings();
-    if (['no-config', 'no-key'].includes(current?.phase) || (!values.model && !values.baseUrl && values.provider === 'custom')) {
-      const guide = el('div', '', 'guide');
-      guide.append(el('div', '第一次使用：'));
-      const steps = el('ol');
-      for (const step of [
-        '打开 设置 → 模组 → AI 歌词动画导演 Plus',
-        '“服务商”选你在用的（任何兼容 OpenAI 接口的都行，列表里没有就选“自定义”填地址）',
-        '填 API 密钥（本机的 Ollama、LM Studio 不用填）',
-        '回到这里点“测试连接”，从列表里挑一个模型名填进设置',
-      ]) steps.append(el('li', step));
-      guide.append(steps);
-      view.append(guide);
+  const renderCastingRoom = (state) => {
+    if (doc.activeElement && castingBody.contains?.(doc.activeElement)) return;
+    castingBody.replaceChildren();
+    const modes = state.modes ?? [];
+    const strategy = state.casting?.strategy ?? 'balanced';
+
+    const stratRow = el('div', '', 'row');
+    stratRow.append(el('span', '整体倾向：', 'muted'));
+    const stratSeg = el('div', '', 'seg');
+    for (const [val, text] of [['balanced', '平衡混排'], ['builtin', '多用内置'], ['mod', '多用模组']]) {
+      const btn = button(text, () => director.setCastingStrategy(val), strategy === val ? 'active' : '');
+      stratSeg.append(btn);
     }
-    if (!current) {
-      view.append(el('div', '现在没有在播放的歌', 'muted'));
-    } else {
-      view.append(el('div', `${current.song.title} - ${current.song.artist}`, 'song'));
-      const status = el('div');
-      status.append(el('span', PHASES[current.phase] ?? current.phase, 'badge'));
-      if (current.message) status.append(el('span', current.message, ['error', 'no-key', 'no-config'].includes(current.phase) ? 'err' : 'muted'));
-      view.append(status);
-      if (current.thought) view.append(el('div', '⚠ 这个模型在“思考”，更贵也更慢：到设置里换一种“关闭思考”的方式，或换个模型', 'warn'));
+    stratRow.append(stratSeg);
+    castingBody.append(stratRow);
 
-      const decision = current.decision;
-      if (decision) {
-        view.append(el('h3', '选择'));
-        view.append(el('div', nameOf(decision.mode), 'mode'));
-        if (decision.reason) view.append(el('div', decision.reason));
-        const applied = current.applied;
-        const ownApply = applied?.mode === decision.mode ? applied : null;
-        const params = ownApply?.written && Object.keys(ownApply.written).length > 0 ? ownApply.written : decision.params;
-        if (params && Object.keys(params).length > 0) view.append(el('div', `参数：${JSON.stringify(params)}`, 'muted'));
-        const fx = ownApply?.fx && Object.keys(ownApply.fx).length > 0 ? ownApply.fx : decision.fx;
-        if (fx && Object.keys(fx).length > 0) {
-          const text = Object.entries(fx)
-            .map(([id, value]) => `${BEAT_EFFECTS[id]?.zh ?? id} ${value.on ? `开 ${value.strength ?? ''}`.trim() : '关'}`)
-            .join('，');
-          view.append(el('div', `鼓点效果：${text}`, 'muted'));
-        } else if (beat && Object.keys(BEAT_EFFECTS).some((id) => id.startsWith(`${decision.mode}.`))) {
-          // The mode has 智能动感 effects but the AI did not set them: say why.
-          let why;
-          if (beat === 'off') why = 'Folia 的智能动感是关的，打开后（歌词样式 → 全局）AI 会一起安排';
-          else if (!values.beatFx) why = '由你自己设；在设置里打开“同时调整智能动感”可交给 AI';
-          else why = '这首是之前定的，没安排鼓点效果；点“重新挑选模式”可让 AI 一起安排';
-          view.append(el('div', `鼓点效果：${why}`, 'muted'));
-        }
-        for (const note of applied?.notes ?? []) view.append(el('div', `· ${note}`, 'muted'));
-        if (decision.confidence) view.append(el('div', `把握 ${pct(decision.confidence)}`, 'muted'));
-        if (current.userMode && current.userMode !== decision.mode) {
-          view.append(el('h3', '你换成的模式'));
-          view.append(el('div', nameOf(current.userMode), 'mode'));
-          const tuned = current.tuned?.mode === current.userMode ? current.tuned : null;
-          if (tuned?.reason) view.append(el('div', tuned.reason));
-          const mine = applied?.mode === current.userMode && Object.keys(applied.written ?? {}).length > 0 ? applied.written : tuned?.params;
-          if (mine && Object.keys(mine).length > 0) view.append(el('div', `参数（AI 按这首歌调的）：${JSON.stringify(mine)}`, 'muted'));
-          else if (current.phase !== 'tuning') view.append(el('div', '参数：沿用这个模式现有的设置', 'muted'));
-        }
-        if (current.tasteUsed) view.append(el('div', `参考了 ${current.tasteUsed} 条你在相似歌上的口味记录`, 'muted'));
-        if (values.learnTaste && current.brief) {
-          const verdict = el('div', '', 'row');
-          verdict.append(
-            button('👍 合适', () => director.feedback('up')),
-            button('👎 不合适，换一个', () => director.feedback('down')),
-          );
-          view.append(verdict);
-        }
-      }
-
-      const brief = current.brief;
-      if (brief) {
-        view.append(el('h3', '歌曲简报'));
-        if (brief.summary) view.append(el('div', brief.summary));
-        view.append(el('div', `情绪：${(brief.mood ?? []).join('、')}　标签：${(brief.tags ?? []).join('、')}`, 'muted'));
-        if (brief.arc) view.append(el('div', `走势：${brief.arc}`, 'muted'));
-        if (brief.contrast) view.append(el('div', `反差：${brief.contrast}`, 'muted'));
-        if (brief.visual) {
-          const table = el('table');
-          for (const [axis, label] of Object.entries(AXES)) {
-            const value = Number(brief.visual[axis]) || 0;
-            const tr = el('tr');
-            const bar = el('span', '', 'bar');
-            bar.style.width = `${Math.round(value * 120)}px`;
-            const cell = el('td');
-            cell.append(bar, el('span', ` ${pct(value)}`, 'muted'));
-            tr.append(el('td', label), cell);
-            table.append(tr);
-          }
-          view.append(table);
-        }
-        view.append(el('div', `${brief.known ? '模型认识这首歌' : '模型不认识这首歌，只凭歌词判断'}　把握 ${pct(brief.confidence)}`, 'muted'));
-      }
-
-      if (current.ranked?.length) {
-        view.append(el('h3', '本地打分（前 5，不满意可以直接换）'));
-        const showing = current.userMode ?? current.decision?.mode;
-        const table = el('table');
-        for (const item of current.ranked.slice(0, 5)) {
-          const tr = el('tr');
-          const pick = el('td');
-          if (item.id === showing) pick.append(el('span', '当前', 'muted'));
-          else pick.append(button('换成', () => director.chooseMode(item.id)));
-          tr.append(
-            el('td', nameOf(item.id)),
-            el('td', item.score.toFixed(3)),
-            el('td', [...item.why.fit.map((tag) => `+${tag}`), ...item.why.avoid.map((tag) => `−${tag}`)].join(' '), 'muted'),
-            pick,
-          );
-          table.append(tr);
-        }
-        view.append(table);
-      }
-
-      if (current.prepared) view.append(el('div', '这首歌是提前准备好的，切歌时直接套用', 'muted'));
-
-      if (next) {
-        view.append(el('h3', '下一首'));
-        const row = el('div');
-        row.append(el('span', PHASES[next.phase] ?? next.phase, 'badge'), el('span', `${next.song.title} - ${next.song.artist}`));
-        view.append(row);
-        if (next.decision) view.append(el('div', `→ ${nameOf(next.decision.mode)}${next.decision.reason ? `：${next.decision.reason}` : ''}`, 'muted'));
-        else if (next.message) view.append(el('div', next.message, next.phase === 'error' ? 'err' : 'muted'));
-      }
-
-      const usage = current.usage;
-      view.append(el('h3', '花费'));
-      view.append(el('div', usage.calls > 0
-        ? `本首：${usage.calls} 次调用，输入 ${usage.input}（缓存 ${usage.cached}）/ 输出 ${usage.output} token${money(usage.cost)}`
-        : '本首：0 次调用', 'muted'));
-      if (next?.usage?.calls > 0) {
-        view.append(el('div', `提前准备下一首：${next.usage.calls} 次调用，输入 ${next.usage.input} / 输出 ${next.usage.output} token${money(next.usage.cost)}`, 'muted'));
-      }
+    if (state.describingMods) {
+      castingBody.append(el('div', '正在后台静默认识新安装的模组…', 'muted'));
     }
-    view.append(el('div', `累计：${totals.calls} 次调用，输入 ${totals.input} / 输出 ${totals.output} token${money(totals.cost)}`, 'muted'));
-    renderTaste(values);
-    renderEval();
+
+    for (const mode of modes) {
+      const item = el('div', '', 'cast-item');
+      const head = el('div', '', 'cast-head');
+      const titleWrap = el('div');
+      const srcBadge = SOURCE_BADGES[mode.source === 'custom' ? (mode.baseSource ?? 'custom') : mode.source] ?? '内置';
+      titleWrap.append(
+        el('span', mode.label || mode.id),
+        el('span', ` · ${srcBadge}`, 'muted'),
+        mode.note ? el('span', ` · “${mode.note}”`, 'muted') : null,
+      );
+
+      const ctrlWrap = el('div', '', 'row');
+      ctrlWrap.style.margin = '0';
+      const seg = el('div', '', 'seg');
+      for (const [st, label] of [['fav', '⭐ 常用'], ['normal', '普通'], ['ban', '🚫 不用']]) {
+        const curStatus = mode.status ?? 'normal';
+        seg.append(button(label, () => director.setCastingPref(mode.id, { status: st }), curStatus === st ? 'active' : ''));
+      }
+      const noteToggle = el('button', expandedNoteModeId === mode.id ? '收起' : '备注');
+      noteToggle.type = 'button';
+      noteToggle.addEventListener('click', () => {
+        expandedNoteModeId = expandedNoteModeId === mode.id ? null : mode.id;
+        lastSignature = '';
+        flushRender();
+      });
+      ctrlWrap.append(seg, noteToggle);
+      head.append(titleWrap, ctrlWrap);
+      item.append(head);
+
+      if (expandedNoteModeId === mode.id) {
+        const noteBox = el('div', '', 'cast-note');
+        const input = el('input');
+        input.type = 'text';
+        input.value = mode.note ?? '';
+        input.setAttribute('placeholder', '告诉 AI 它适合什么歌（例如：古风慢歌、赛博电音）');
+
+        const saveBtn = button('保存备注', async () => {
+          expandedNoteModeId = null;
+          return director.setCastingPref(mode.id, { note: input.value });
+        });
+        const row = el('div', '', 'row');
+        row.style.margin = '0';
+        row.append(input, saveBtn);
+        noteBox.append(row);
+        item.append(noteBox);
+      }
+
+      castingBody.append(item);
+    }
+
+    const bottomActions = el('div', '', 'row');
+    bottomActions.append(
+      button('让 AI 重新认识新模组', () => director.redescribeMods()),
+      button('导入旧版记忆', () => director.importLegacyData()),
+    );
+    castingBody.append(bottomActions);
   };
 
-  /* M5: what has been learnt, newest first, with a way to start over. */
-  const tasteBox = document.createElement('div');
-  root.insertBefore(tasteBox, evalBox);
-  const clearTaste = button('清除口味记录', () => director.clearTaste());
-  const renderTaste = (values) => {
+  const clearTasteBtn = button('清除口味记录', () => director.clearTaste());
+  const renderTaste = (values, modes) => {
     tasteBox.replaceChildren();
-    if (!values.learnTaste) return;
-    const { items, summary } = director.getTaste();
+    if (!values.learnTaste || typeof director.getTaste !== 'function') return;
+    const { items = [], summary = '' } = director.getTaste();
     tasteBox.append(el('h3', `你的口味（${items.length} 条记录）`));
     if (items.length === 0) {
       tasteBox.append(el('div', '还没有记录。手动换模式（停留 8 秒以上）、点 👍 / 👎 都会记下来，之后相似的歌会参考。', 'muted'));
       return;
     }
     if (summary) tasteBox.append(el('div', summary));
-    for (const item of items.slice(-5).reverse()) tasteBox.append(el('div', `· ${describeItem(item, nameOf)}`, 'muted'));
+    const shortName = (id) => modes.find((m) => m.id === id)?.label ?? PROFILES[id]?.name ?? id;
+    for (const item of items.slice(-5).reverse()) {
+      tasteBox.append(el('div', `· ${describeItem(item, shortName)}`, 'muted'));
+    }
     const row = el('div', '', 'row');
-    row.append(clearTaste);
+    row.append(clearTasteBtn);
     tasteBox.append(row);
   };
 
-  /* Developer tool: the evaluation set (settings → 显示评测工具). */
-  const evalOut = document.createElement('div');
-  evalOut.className = 'test';
-  const evalActions = document.createElement('div');
-  evalActions.className = 'row';
-  evalActions.append(
-    button('运行评测', () => evaluator.evaluate()),
-    button('重新理解后评测', () => evaluator.evaluate({ rebrief: true })),
-    button('复制评测结果（JSON）', async () => {
-      const report = await evaluator.getReport();
-      if (!report) return '还没有评测结果';
-      await navigator.clipboard.writeText(JSON.stringify(report, null, 1));
-      return '已复制到剪贴板';
-    }),
-  );
-  const renderEval = () => {
+  const evalOut = el('div', '', 'test');
+  const evalActions = el('div', '', 'row');
+  if (evaluator) {
+    evalActions.append(
+      button('运行评测', () => evaluator.evaluate()),
+      button('重新理解后评测', () => evaluator.evaluate({ rebrief: true })),
+      button('复制评测结果（JSON）', async () => {
+        const report = await evaluator.getReport();
+        if (!report) return '还没有评测结果';
+        await globalThis.navigator?.clipboard?.writeText(JSON.stringify(report, null, 1));
+        return '已复制到剪贴板';
+      }),
+    );
+  }
+  const renderEval = (values, modes) => {
     evalBox.replaceChildren();
-    if (!evaluator || !settings().devTools) return;
+    if (!evaluator || !values.devTools) return;
     evalBox.append(el('h3', '评测集（开发者）'), evalActions, evalOut);
     const run = evaluator.getRun();
     if (!run) {
@@ -2705,24 +5388,256 @@ const mountPanel = (container, ctx, { director, evaluator, folium, settings, onR
     for (const row of run.rows) {
       lines.push(row.error
         ? `✗ ${row.title}：${row.error}`
-        : `${row.hit ? '✓' : '✗'} ${row.title} → ${nameOf(row.decision.mode)}（可接受：${row.accept.join('、')}；本地前三 ${row.top.slice(0, 3).map((item) => item.id).join('、')}）`);
+        : `${row.hit ? '✓' : '✗'} ${row.title} → ${labelForMode(row.decision.mode, modes)}（可接受：${row.accept.join('、')}；本地前三 ${row.top.slice(0, 3).map((item) => item.id).join('、')}）`);
     }
     evalOut.textContent = lines.filter(Boolean).join('\n');
   };
 
-  const stop = onRender(render);
-  ctx.every(1000, render);
-  render();
-  return stop;
+  const flushRender = () => {
+    if (disposed) return;
+    if (pointerHeld) {
+      deferredRender = true;
+      return;
+    }
+    deferredRender = false;
+
+    const state = director.getState();
+    const values = settings();
+    const tasteCount = values.learnTaste && typeof director.getTaste === 'function' ? director.getTaste().items.length : 0;
+    const evalRun = evaluator && values.devTools ? evaluator.getRun() : null;
+    const sig = computeRenderSignature(state, {
+      tasteCount,
+      noteId: expandedNoteModeId,
+      evalDone: evalRun ? `${evalRun.running}:${evalRun.done}` : '',
+    });
+
+    const isTransient = TRANSIENT_PHASES.has(state.current?.phase)
+      || TRANSIENT_PHASES.has(state.next?.phase)
+      || Boolean(state.describingMods)
+      || Boolean(evalRun?.running);
+    syncSharedPoller(flushRender, isTransient);
+
+    if (sig === lastSignature) return;
+    lastSignature = sig;
+
+    const { current, next, totals, beat, intensity, modes = [] } = state;
+    const modeName = (id) => labelForMode(id, modes);
+    view.replaceChildren();
+
+    if (['no-config', 'no-key'].includes(current?.phase) || (!values.model && !values.baseUrl && values.provider === 'custom')) {
+      const guide = el('div', '', 'guide');
+      guide.append(el('div', '第一次使用：'));
+      const steps = el('ol');
+      for (const step of [
+        '打开 设置 → 模组 → AI 歌词动画导演 Plus',
+        '“服务商”选你在用的（任何兼容 OpenAI 接口的都行，列表里没有就选“自定义”填地址）',
+        '填 API 密钥（本机的 Ollama、LM Studio 不用填）',
+        '回到这里点“测试连接”，从列表里挑一个模型名填进设置',
+      ]) steps.append(el('li', step));
+      guide.append(steps);
+      view.append(guide);
+    }
+
+    if (!current) {
+      view.append(el('div', '现在没有在播放的歌', 'muted'));
+    } else {
+      view.append(el('div', `${current.song.title} - ${current.song.artist}`, 'song'));
+
+      const statusRow = el('div', '', 'status-line');
+      statusRow.append(el('span', PHASES[current.phase] ?? current.phase, 'badge'));
+
+      const shownIntensity = current.decision?.intensity ?? intensity ?? 'normal';
+      if (INTENSITY_LABELS[shownIntensity]) {
+        statusRow.append(el('span', INTENSITY_LABELS[shownIntensity], 'tag-soft'));
+      }
+      const audioLabel = AUDIO_BADGES[current.audioBadge ?? 'lyrics-only'] ?? AUDIO_BADGES['lyrics-only'];
+      statusRow.append(el('span', `· ${audioLabel}`, 'tag-soft'));
+      view.append(statusRow);
+
+      if (current.message) {
+        view.append(el('div', current.message, ['error', 'no-key', 'no-config'].includes(current.phase) ? 'err' : 'muted'));
+      }
+      if (current.thought) {
+        view.append(el('div', '⚠ 这个模型在“思考”，更贵也更慢：到设置里换一种“关闭思考”的方式，或换个模型', 'warn'));
+      }
+
+      const decision = current.decision;
+      if (decision) {
+        view.append(el('h3', '当前舞台'));
+        view.append(el('div', modeName(decision.mode), 'mode'));
+        if (decision.reason) view.append(el('div', decision.reason));
+
+        const applied = current.applied;
+        const ownApply = applied?.mode === decision.mode ? applied : null;
+        const params = ownApply?.written && Object.keys(ownApply.written).length > 0 ? ownApply.written : decision.params;
+        if (params && Object.keys(params).length > 0) {
+          view.append(el('div', `参数：${JSON.stringify(params)}`, 'muted'));
+        }
+
+        const fx = ownApply?.fx && Object.keys(ownApply.fx).length > 0 ? ownApply.fx : decision.fx;
+        if (fx && Object.keys(fx).length > 0) {
+          const text = Object.entries(fx).map(([id, val]) => formatFxEntry(id, val)).join('，');
+          view.append(el('div', `鼓点效果：${text}`, 'muted'));
+        } else if (beat && Object.keys(BEAT_EFFECTS).some((id) => id.startsWith(`${decision.mode}.`))) {
+          let why;
+          if (beat === 'off') why = 'Folia 的智能动感是关的，打开后（歌词样式 → 全局）AI 会一起安排';
+          else if (!values.beatFx) why = '由你自己设；在设置里打开“同时调整智能动感”可交给 AI';
+          else why = '这首是之前定的，没安排鼓点效果；点“重新挑选模式”可让 AI 一起安排';
+          view.append(el('div', `鼓点效果：${why}`, 'muted'));
+        }
+
+        for (const note of applied?.notes ?? []) view.append(el('div', `· ${note}`, 'muted'));
+        if (decision.confidence) view.append(el('div', `把握 ${pct(decision.confidence)}`, 'muted'));
+
+        if (current.userMode && current.userMode !== decision.mode) {
+          view.append(el('h3', '你换成的模式'));
+          view.append(el('div', modeName(current.userMode), 'mode'));
+          const tuned = current.tuned?.mode === current.userMode ? current.tuned : null;
+          if (tuned?.reason) view.append(el('div', tuned.reason));
+          const mine = applied?.mode === current.userMode && Object.keys(applied.written ?? {}).length > 0 ? applied.written : tuned?.params;
+          if (mine && Object.keys(mine).length > 0) view.append(el('div', `参数（AI 按这首歌调的）：${JSON.stringify(mine)}`, 'muted'));
+          else if (current.phase !== 'tuning') view.append(el('div', '参数：沿用这个模式现有的设置', 'muted'));
+        }
+
+        if (current.tasteUsed) view.append(el('div', `参考了 ${current.tasteUsed} 条你在相似歌上的口味记录`, 'muted'));
+      }
+
+      const quickRow = el('div', '', 'row');
+      quickRow.append(
+        button(current.locked ? '🔓 取消锁定' : '📌 锁定这首歌', () => director.toggleLockCurrent(), current.locked ? 'active' : ''),
+      );
+      if (decision && values.learnTaste && current.brief) {
+        quickRow.append(
+          button('👍 合适', () => director.feedback('up')),
+          button('👎 不合适，换一个', () => director.feedback('down')),
+        );
+      }
+      view.append(quickRow);
+
+      const brief = current.brief;
+      if (brief) {
+        view.append(el('h3', '歌曲简报'));
+        if (brief.summary) view.append(el('div', brief.summary));
+        view.append(el('div', `情绪：${(brief.mood ?? []).join('、')}　标签：${(brief.tags ?? []).join('、')}`, 'muted'));
+        if (brief.arc) view.append(el('div', `走势：${brief.arc}`, 'muted'));
+        if (brief.contrast) view.append(el('div', `反差：${brief.contrast}`, 'muted'));
+        if (brief.visual) {
+          const table = el('table');
+          for (const [axis, label] of Object.entries(AXES)) {
+            const value = Number(brief.visual[axis]) || 0;
+            const tr = el('tr');
+            const bar = el('span', '', 'bar');
+            bar.style.width = `${Math.round(value * 110)}px`;
+            const cell = el('td');
+            cell.append(bar, el('span', ` ${pct(value)}`, 'muted'));
+            tr.append(el('td', label), cell);
+            table.append(tr);
+          }
+          view.append(table);
+        }
+        view.append(el('div', `${brief.known ? '模型认识这首歌' : '按歌词与听感综合判断'}　把握 ${pct(brief.confidence)}`, 'muted'));
+      }
+
+      if (current.ranked?.length) {
+        view.append(el('h3', '本地打分（前 5，不满意可以直接换）'));
+        const showing = current.userMode ?? current.decision?.mode;
+        const table = el('table');
+        for (const item of current.ranked.slice(0, 5)) {
+          const tr = el('tr');
+          const pick = el('td');
+          if (item.id === showing) pick.append(el('span', '当前', 'muted'));
+          else pick.append(button('换成', () => director.chooseMode(item.id)));
+          const whyFit = item.why?.fit ?? [];
+          const whyAvoid = item.why?.avoid ?? [];
+          tr.append(
+            el('td', modeName(item.id)),
+            el('td', item.score.toFixed(3)),
+            el('td', [...whyFit.map((tag) => `+${tag}`), ...whyAvoid.map((tag) => `−${tag}`)].join(' '), 'muted'),
+            pick,
+          );
+          table.append(tr);
+        }
+        view.append(table);
+      }
+
+      if (current.prepared) view.append(el('div', '这首歌是提前准备好的，切歌时直接套用', 'muted'));
+
+      if (next) {
+        view.append(el('h3', '下一首'));
+        const row = el('div');
+        row.append(el('span', PHASES[next.phase] ?? next.phase, 'badge'), el('span', ` ${next.song.title} - ${next.song.artist}`));
+        view.append(row);
+        if (next.decision) view.append(el('div', `→ ${modeName(next.decision.mode)}${next.decision.reason ? `：${next.decision.reason}` : ''}`, 'muted'));
+        else if (next.message) view.append(el('div', next.message, next.phase === 'error' ? 'err' : 'muted'));
+      }
+
+      const usage = current.usage ?? { calls: 0, input: 0, output: 0, cached: 0, cost: 0 };
+      view.append(el('h3', '花费'));
+      view.append(el('div', usage.calls > 0
+        ? `本首：${usage.calls} 次调用，输入 ${usage.input}（缓存 ${usage.cached}）/ 输出 ${usage.output} token${money(usage.cost)}`
+        : '本首：0 次调用', 'muted'));
+      if (next?.usage?.calls > 0) {
+        view.append(el('div', `提前准备下一首：${next.usage.calls} 次调用，输入 ${next.usage.input} / 输出 ${next.usage.output} token${money(next.usage.cost)}`, 'muted'));
+      }
+    }
+
+    view.append(el('div', `累计：${totals?.calls ?? 0} 次调用，输入 ${totals?.input ?? 0} / 输出 ${totals?.output ?? 0} token${money(totals?.cost ?? 0)}`, 'muted'));
+    renderCastingRoom(state);
+    renderTaste(values, modes);
+    renderEval(values, modes);
+  };
+
+  const releasePointerHold = () => {
+    if (pointerGuardTimer) {
+      clearTimeout(pointerGuardTimer);
+      pointerGuardTimer = null;
+    }
+    if (!pointerHeld) return;
+    pointerHeld = false;
+    if (deferredRender) flushRender();
+  };
+
+  root.addEventListener('pointerdown', () => {
+    pointerHeld = true;
+    if (pointerGuardTimer) clearTimeout(pointerGuardTimer);
+    pointerGuardTimer = setTimeout(() => {
+      pointerGuardTimer = null;
+      pointerHeld = false;
+      if (deferredRender) flushRender();
+    }, POINTER_HOLD_MAX_MS);
+    pointerGuardTimer.unref?.();
+  });
+  root.addEventListener('pointerup', releasePointerHold);
+  root.addEventListener('pointercancel', releasePointerHold);
+
+  const unsubDirector = typeof director.onRender === 'function'
+    ? director.onRender(flushRender)
+    : (typeof deps.onRender === 'function' ? deps.onRender(flushRender) : () => {});
+
+  const cleanup = () => {
+    if (disposed) return;
+    disposed = true;
+    syncSharedPoller(flushRender, false);
+    if (pointerGuardTimer) {
+      clearTimeout(pointerGuardTimer);
+      pointerGuardTimer = null;
+    }
+    unsubDirector?.();
+  };
+  ctx?.onDispose?.(cleanup);
+
+  flushRender();
+  return cleanup;
 };
-return { mountPanel };
+return { computeRenderSignature, mountPanel };
 })();
 
 // ---- src/client.mjs (entry)
-// AI 歌词动画导演 Plus — entry point. Wires settings, events, the panel and the
-// commands to the director. See DESIGN.md for the plan and M0 findings.
+// AI 歌词动画导演 Plus 2.0（听感双核版）— Folium 2 client entry point.
+// Wires settings, live audio perception `stageLayers`, dual visualizer events,
+// player panel tab, and commands to the dual-core director.
 
-const { createHostAdapter } = __host_adapter;
+const { isHostSupported, createHostAdapter } = __host_adapter;
 const { createStore } = __store;
 const { createDirector } = __director;
 const { createEvaluator } = __evaluate;
@@ -2753,20 +5668,27 @@ const SETTINGS = [
       { value: 'thinking', label: T('thinking: disabled（DeepSeek、智谱、豆包）', 'thinking: disabled') },
       { value: 'enable_thinking', label: T('enable_thinking: false（通义千问、硅基流动）', 'enable_thinking: false') },
       { value: 'reasoning_effort', label: T('reasoning_effort: low（OpenAI、Gemini）', 'reasoning_effort: low') },
+      { value: 'reasoning_effort_none', label: T('reasoning_effort: none（OpenAI 新模型、Gemini）', 'reasoning_effort: none') },
       { value: 'none', label: T('不发送（模型本身不思考时）', 'Send nothing') },
     ] },
   { key: 'temperature', type: 'number', group: T('接口', 'API'), label: T('温度', 'Temperature'),
     description: T('越低越稳定', 'Lower is steadier'), defaultValue: 0.3, min: 0, max: 1, step: 0.05 },
   { key: 'autoDecide', type: 'boolean', group: T('行为', 'Behaviour'), label: T('换歌时自动决策', 'Decide on every song change'), defaultValue: true },
   { key: 'applyParams', type: 'boolean', group: T('行为', 'Behaviour'), label: T('同时调整参数', 'Apply parameters too'),
-    description: T('关闭则只切换模式。第一次改动前会保存快照，可以随时恢复', 'Off: switch the mode only'), defaultValue: true },
+    description: T('关闭则只切换模式。第一次改动前会自动按需快照，随时可恢复原样', 'Off: switch the mode only'), defaultValue: true },
   { key: 'beatFx', type: 'boolean', group: T('行为', 'Behaviour'), label: T('同时调整智能动感（鼓点效果）', 'Set beat effects too'),
-    description: T('需要先在 Folia 的歌词样式→全局里打开智能动感。AI 会为每首歌决定当前模式的鼓点效果（如凝彩的墨染奥行）开不开、多强', 'Needs Smart beat on in Folia'), defaultValue: true },
+    description: T('需要先在 Folia 的歌词样式→全局里打开智能动感。AI 会按歌曲节奏安排鼓点与分部强度', 'Needs Smart beat on in Folia'), defaultValue: true },
+  { key: 'adjustIntensity', type: 'boolean', group: T('行为', 'Behaviour'), label: T('同时调整全局动效强度', 'Adjust animation intensity too'),
+    description: T('按歌曲动静与情绪自动切换 宁静 / 正常 / 狂热；你在播放器里手动调过动效强度后本首自动让步', 'Switch between calm / normal / chaotic per song'), defaultValue: true },
+  { key: 'audioProbe', type: 'boolean', group: T('听感与模组', 'Audio & Mods'), label: T('开启真实听感感知与听后校准', 'Enable live audio perception & recalibration'),
+    description: T('静默感知歌曲真实能量与低频鼓点（零画面开销，绝不上传音频），自动纠正“丧词快歌”纯文字误判', 'Perceives live energy locally to fix lyrics-only misjudgments'), defaultValue: true },
+  { key: 'describeMods', type: 'boolean', group: T('听感与模组', 'Audio & Mods'), label: T('自动认识新安装的第三方模组', 'Auto-recognize new third-party mods'),
+    description: T('检测到未收录的第三方歌词模组时，在后台静默生成一次视觉画像并持久缓存，绝不卡切歌', 'Recognize unknown third-party mods silently in background'), defaultValue: true },
   { key: 'learnTaste', type: 'boolean', group: T('行为', 'Behaviour'), label: T('学习我的口味', 'Learn my taste'),
     description: T('手动换模式、点 👍 / 👎 会被记下（最近 30 条），之后相似的歌会参考。可在面板里清除', 'Manual switches and 👍 / 👎 shape later picks'), defaultValue: true },
   { key: 'remember', type: 'boolean', group: T('行为', 'Behaviour'), label: T('记住每首歌的选择', 'Remember each song'), defaultValue: true },
   { key: 'prefetch', type: 'boolean', group: T('行为', 'Behaviour'), label: T('提前为下一首做准备', 'Prepare the next song'),
-    description: T('当前这首放着时就先决定好队列里的下一首，切歌瞬间直接套用（只支持在线歌曲，需要打开“记住每首歌的选择”）', 'Decide the next queued song in the background'), defaultValue: true },
+    description: T('当前这首放着时就先决定好队列里的下一首，切歌瞬间直接防撞套用', 'Decide the next queued song in the background'), defaultValue: true },
   { key: 'economy', type: 'boolean', group: T('行为', 'Behaviour'), label: T('省钱模式', 'Economy mode'),
     description: T('本地打分第一名明显领先时跳过第 2 步', 'Skip step 2 when the local ranking is clear'), defaultValue: false },
   { key: 'userHint', type: 'text', group: T('行为', 'Behaviour'), label: T('偏好提示（可选）', 'Preference hint'),
@@ -2778,14 +5700,13 @@ const SETTINGS = [
   { key: 'priceIn', type: 'number', group: T('花费显示', 'Cost'), label: T('输入单价（每百万 token）', 'Input price per 1M tokens'),
     description: T('照服务商价格页填，只用于面板估算花费；填 0 只显示 token 数', 'From the price page of your provider; 0 shows tokens only'), defaultValue: 0, min: 0, max: 200, step: 0.01 },
   { key: 'priceOut', type: 'number', group: T('花费显示', 'Cost'), label: T('输出单价（每百万 token）', 'Output price per 1M tokens'), defaultValue: 0, min: 0, max: 400, step: 0.01 },
-  // Only in a developer build (node dev/build.mjs --dev); the release has no evaluator.
   ...(createEvaluator ? [{ key: 'devTools', type: 'boolean', group: T('开发者', 'Developer'), label: T('显示评测工具', 'Show evaluation tools'),
     description: T('在面板和命令面板里加“评测”：用内置的 42 首歌跑一遍，看选择和人工标注对得上多少。一次约 60 次调用', 'Run the built-in 42-song evaluation; about 60 calls'), defaultValue: false }] : []),
 ];
 
 export default async function activate(folium) {
-  if ((folium.host?.folium?.minor ?? 0) < 8) {
-    folium.ui.toast('AI 歌词动画导演 Plus 需要 Folium 1.8 或更新版本的 Folia', { type: 'error' });
+  if (!isHostSupported(folium)) {
+    folium.ui?.toast?.('AI 歌词动画导演 Plus 2.0 需要 Folia 0.8.0（Folium 2 / 1.8+）或更新版本', { type: 'error' });
     return undefined;
   }
 
@@ -2795,6 +5716,7 @@ export default async function activate(folium) {
     description: T('选服务商、填模型名和 API 密钥，然后在播放器面板「AI 导演」里点“测试连接”', 'Pick a provider, model and key, then "Test connection" in the panel'),
     settings: SETTINGS,
   });
+
   const settings = () => {
     const values = section.settings.get();
     return {
@@ -2806,6 +5728,9 @@ export default async function activate(folium) {
       autoDecide: values.autoDecide !== false,
       applyParams: values.applyParams !== false,
       beatFx: values.beatFx !== false,
+      adjustIntensity: values.adjustIntensity !== false,
+      audioProbe: values.audioProbe !== false,
+      describeMods: values.describeMods !== false,
       learnTaste: values.learnTaste !== false,
       remember: values.remember !== false,
       prefetch: values.prefetch !== false,
@@ -2818,7 +5743,6 @@ export default async function activate(folium) {
     };
   };
 
-  const renderers = new Set();
   const host = createHostAdapter(folium);
   const store = createStore(folium.storage, folium.log);
   const director = createDirector({
@@ -2826,16 +5750,17 @@ export default async function activate(folium) {
     host,
     store,
     settings,
-    onChange: () => renderers.forEach((render) => render()),
   });
   const evaluator = createEvaluator?.({ folium, store, settings, ...director.forEvaluation() }) ?? null;
 
   folium.events.on('playback.songChanged', ({ song }) => director.onSongChanged(song));
   folium.events.on('lyrics.loaded', ({ song, lines }) => director.onLyricsLoaded(song, lines));
   folium.events.on('theme.changed', ({ theme }) => director.onThemeChanged(theme));
-  folium.events.on('visualizer.modeChanged', ({ mode, origin }) => director.onModeChanged(mode, origin));
+  host.onModeChanged((mode, origin) => director.onModeChanged(mode, origin));
+  host.onAnimationIntensityChanged((intensity, origin) => director.onAnimationIntensityChanged(intensity, origin));
   folium.events.on('playback.queueChanged', () => director.onQueueChanged());
   folium.events.on('playback.loopModeChanged', () => director.onQueueChanged());
+
   folium.secrets.subscribe((key) => {
     if (key === 'apiKey') director.onSetupChanged();
   });
@@ -2845,19 +5770,26 @@ export default async function activate(folium) {
     syncEvalCommand();
   });
 
+  if (folium.registries.stageLayers?.register) {
+    folium.registries.stageLayers.register({
+      id: 'audio-probe',
+      slot: 'player.stage.back',
+      interactive: false,
+      mount: (container, ctx) => director.audioProbe.mount(container, ctx),
+    });
+  }
+
   folium.registries.playerPanelTabs.register({
     id: PANEL_ID,
     label: T('AI 导演', 'AI director'),
+    icon: 'sparkles',
     order: 600,
     mount: (container, ctx) => mountPanel(container, ctx, {
       director,
+      host,
       evaluator,
       folium,
       settings,
-      onRender: (render) => {
-        renderers.add(render);
-        return () => renderers.delete(render);
-      },
     }),
   });
 
@@ -2868,6 +5800,7 @@ export default async function activate(folium) {
     run,
   });
   command('decide', 'AI 导演 Plus：为这首歌决策', 'AI director Plus: decide this song', () => director.decideNow());
+  command('lock', 'AI 导演 Plus：锁定 / 取消锁定这首歌的模式 📌', 'AI director Plus: lock / unlock this song 📌', () => director.toggleLockCurrent(), ['锁定', 'lock']);
   command('like', 'AI 导演 Plus：这个模式合适 👍', 'AI director Plus: this fits 👍', () => director.feedback('up'), ['喜欢', '合适']);
   command('dislike', 'AI 导演 Plus：不合适，换一个 👎', 'AI director Plus: does not fit, pick another 👎', () => director.feedback('down'), ['不喜欢', '换']);
   command('redecide', 'AI 导演 Plus：重新挑选模式', 'AI director Plus: pick again', () => director.decideNow({ force: true }), ['重新']);
@@ -2878,7 +5811,7 @@ export default async function activate(folium) {
     if (!report.chat) return report.modelsError ? `获取模型失败：${report.modelsError}` : `连接正常，可用模型 ${report.models?.length ?? 0} 个，请在设置里填模型名`;
     return `连接正常：${report.chat.ms} ms${report.chat.thought ? '，但模型在“思考”，建议换一种关闭思考的方式' : ''}`;
   }, ['测试', '连接']);
-  // About 60 calls a run: listed only while the developer switch is on.
+
   let evalCommand = null;
   const syncEvalCommand = () => {
     if (settings().devTools && !evalCommand) {
@@ -2889,13 +5822,13 @@ export default async function activate(folium) {
     }
   };
   syncEvalCommand();
-  command('restore', 'AI 导演 Plus：恢复原来的设置', 'AI director Plus: restore my settings', () => director.restore(), ['恢复', '还原']);
+
+  command('restore', 'AI 导演 Plus：恢复原来的设置', 'AI director Plus: restore my settings', () => director.restoreSnapshot(), ['恢复', '还原']);
   command('open', 'AI 导演 Plus：打开面板', 'AI director Plus: open panel', () => {
     folium.ui.openPlayerPanel(PANEL_ID);
     return '已打开';
   }, ['面板']);
 
-  // Not awaited: the first song may wait for a lyric gap, and activation must not.
   director.start().catch((error) => folium.log.warn('启动时处理当前歌曲出错', { message: String(error?.message ?? error) }));
-  return () => director.dispose();
+  return () => director.stop();
 }

@@ -1,21 +1,60 @@
-// The "AI 导演" player panel tab: what the director is doing for the song on
-// screen, the brief, the ranking, the decision and what it cost.
+// Player panel tab ("AI 导演") — v2.0.0 plain-language UI & Casting Room.
+//   - Zero-drop click architecture: completely eliminates `ctx.every(1000)` polling;
+//     driven by `director.onRender` + `computeRenderSignature` diffing + module-level
+//     shared light poller active only during transient phases + pointer-hold deferral
+//     with a 2000 ms automatic release guard.
+//   - Plain-language UX: human-readable badges (`记忆命中` / `防撞车，临时换了个同风格` /
+//     `📌 已锁定`, `宁静/正常/狂热`, `已听过校准/听歌感知中/按歌词预判`), single lock toggle,
+//     and a default-collapsed "选角室 · 模组偏好" drawer.
 
 import { PROFILES } from './profiles.mjs';
 import { BEAT_EFFECTS } from './params.mjs';
 import { describeItem } from './taste.mjs';
 
+const POINTER_HOLD_MAX_MS = 2000;
+const SHARED_POLL_MS = 800;
+const TRANSIENT_PHASES = new Set([
+  'waiting-lyrics',
+  'briefing',
+  'deciding',
+  'waiting-gap',
+  'tuning',
+  'waiting-prepare',
+  'fetching',
+]);
+
+// Module-level shared light timer: active only while at least one mounted panel is in a transient phase.
+const activePollCallbacks = new Set();
+let sharedPollTimer = null;
+
+const syncSharedPoller = (callback, active) => {
+  if (active) activePollCallbacks.add(callback);
+  else activePollCallbacks.delete(callback);
+
+  if (activePollCallbacks.size > 0 && !sharedPollTimer) {
+    sharedPollTimer = setInterval(() => {
+      for (const fn of [...activePollCallbacks]) fn();
+    }, SHARED_POLL_MS);
+    sharedPollTimer.unref?.();
+  } else if (activePollCallbacks.size === 0 && sharedPollTimer) {
+    clearInterval(sharedPollTimer);
+    sharedPollTimer = null;
+  }
+};
+
 const PHASES = {
   idle: '空闲',
   'waiting-lyrics': '等歌词',
-  briefing: '理解歌曲中',
-  deciding: '挑选模式中',
-  'waiting-gap': '等歌词空隙',
+  briefing: '正在读歌词…',
+  deciding: '正在选模式…',
+  'waiting-gap': '等句间空隙',
   applied: '已应用',
   remembered: '记忆命中',
-  'user-memory': '沿用你的手动选择',
-  tuning: '调参数中',
-  user: '你已手动接管',
+  'user-memory': '记忆命中',
+  'anti-repeat': '防撞车，临时换了个同风格',
+  locked: '📌 已锁定',
+  tuning: '正在调参数…',
+  user: '你已手动切换',
   'no-key': '缺少密钥',
   'no-config': '还没设置好',
   'waiting-prepare': '提前准备中',
@@ -25,69 +64,180 @@ const PHASES = {
   error: '出错',
 };
 
+const INTENSITY_LABELS = {
+  calm: '动效：宁静',
+  normal: '动效：正常',
+  chaotic: '动效：狂热',
+};
+
+const AUDIO_BADGES = {
+  calibrated: '已听过校准',
+  listening: '听歌感知中',
+  'lyrics-only': '按歌词预判',
+};
+
+const SOURCE_BADGES = {
+  builtin: '内置',
+  curated: '精选',
+  ai: 'AI认识',
+  custom: 'AI认识',
+  unknown: '待认识',
+};
+
 const AXES = { motion: '运动', density: '密度', warmth: '温度', space: '纵深', story: '叙事' };
-const nameOf = (mode) => (PROFILES[mode] ? `${PROFILES[mode].name}（${mode}）` : mode);
 const pct = (value) => (typeof value === 'number' ? value.toFixed(2) : '—');
 
+/** Pure state fingerprint used to skip redundant DOM rebuilds when nothing visible changed. */
+export const computeRenderSignature = (state, extra = {}) => {
+  const cur = state?.current;
+  const nxt = state?.next;
+  return JSON.stringify({
+    c: cur ? {
+      k: cur.key,
+      t: cur.song?.title,
+      a: cur.song?.artist,
+      p: cur.phase,
+      m: cur.message,
+      lk: Boolean(cur.locked),
+      ab: cur.audioBadge,
+      um: cur.userMode ?? null,
+      tn: cur.tuned ?? null,
+      d: cur.decision ? {
+        mode: cur.decision.mode,
+        params: cur.decision.params,
+        fx: cur.decision.fx,
+        it: cur.decision.intensity,
+        r: cur.decision.reason,
+        cf: cur.decision.confidence,
+      } : null,
+      ap: cur.applied ?? null,
+      br: cur.brief ? { s: cur.brief.summary, md: cur.brief.mood, tg: cur.brief.tags, v: cur.brief.visual, kn: cur.brief.known, cf: cur.brief.confidence } : null,
+      rk: (cur.ranked ?? []).slice(0, 5).map((r) => [r.id, r.score]),
+      u: cur.usage,
+      th: Boolean(cur.thought),
+      pr: Boolean(cur.prepared),
+      tu: cur.tasteUsed ?? 0,
+    } : null,
+    n: nxt ? { k: nxt.key, t: nxt.song?.title, p: nxt.phase, m: nxt.message, dm: nxt.decision?.mode, dr: nxt.decision?.reason, u: nxt.usage } : null,
+    tot: state?.totals,
+    dm: Boolean(state?.describingMods),
+    bt: state?.beat,
+    it: state?.intensity,
+    cs: state?.casting,
+    md: (state?.modes ?? []).map((m) => [m.id, m.label, m.source, m.status, m.note, m.pace, m.valence]),
+    ex: extra,
+  });
+};
+
+const formatFxEntry = (id, value) => {
+  const title = BEAT_EFFECTS[id]?.zh ?? id;
+  if (!value?.on) return `${title} 关`;
+  if (value.parts && Object.keys(value.parts).length > 0) {
+    const partsText = Object.entries(value.parts).map(([k, v]) => `${k}:${v}`).join('/');
+    return `${title} 开(${partsText})`;
+  }
+  return `${title} 开 ${value.strength ?? ''}`.trim();
+};
+
 const CSS = `
-  .ad { font: 13px/1.55 system-ui, sans-serif; padding: 12px; color: inherit; }
-  .ad h3 { font-size: 13px; margin: 14px 0 4px; opacity: 0.75; font-weight: 600; }
-  .ad .song { font-size: 15px; font-weight: 600; }
-  .ad .badge { display: inline-block; padding: 1px 8px; border-radius: 10px; border: 1px solid currentColor; font-size: 12px; margin-right: 6px; }
-  .ad .muted { opacity: 0.6; font-size: 12px; }
-  .ad .err { color: #ff8a80; }
-  .ad .mode { font-size: 16px; font-weight: 600; }
-  .ad .row { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+  .ad { font: 13px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; padding: 12px; color: inherit; font-variant-numeric: tabular-nums; }
+  .ad h3 { font-size: 13px; margin: 14px 0 6px; opacity: 0.78; font-weight: 600; letter-spacing: -0.01em; }
+  .ad .song { font-size: 15px; font-weight: 600; letter-spacing: -0.02em; margin-bottom: 4px; }
+  .ad .status-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 4px 0 8px; }
+  .ad .badge { display: inline-block; padding: 1px 8px; border-radius: 999px; border: 1px solid currentColor; font-size: 12px; opacity: 0.9; }
+  .ad .tag-soft { font-size: 12px; opacity: 0.72; }
+  .ad .muted { opacity: 0.62; font-size: 12px; }
+  .ad .err { color: #ff8a80; font-size: 12px; }
+  .ad .warn { color: #ffcc80; font-size: 12px; margin: 4px 0; }
+  .ad .mode { font-size: 15px; font-weight: 600; margin: 2px 0; }
+  .ad .row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 8px 0; }
   .ad button { font: inherit; font-size: 12px; padding: 4px 10px; border-radius: 6px; cursor: pointer;
-    border: 1px solid currentColor; background: transparent; color: inherit; opacity: 0.85; white-space: nowrap; }
+    border: 1px solid currentColor; background: transparent; color: inherit; opacity: 0.84; white-space: nowrap;
+    transition: opacity 160ms cubic-bezier(0.22, 1, 0.36, 1), transform 160ms cubic-bezier(0.22, 1, 0.36, 1); }
   .ad button:hover { opacity: 1; }
+  .ad button.active { opacity: 1; font-weight: 600; background: rgba(128, 128, 128, 0.18); }
+  .ad .seg { display: inline-flex; border: 1px solid currentColor; border-radius: 6px; overflow: hidden; }
+  .ad .seg button { border: 0; border-right: 1px solid rgba(128, 128, 128, 0.35); border-radius: 0; padding: 3px 8px; }
+  .ad .seg button:last-child { border-right: 0; }
   .ad table { border-collapse: collapse; width: 100%; font-size: 12px; }
-  .ad td { padding: 2px 4px; vertical-align: top; }
+  .ad td { padding: 3px 4px; vertical-align: middle; }
+  .ad .divider { border-top: 1px solid rgba(128, 128, 128, 0.22); margin: 12px 0; }
   .ad .guide { border: 1px dashed currentColor; border-radius: 8px; padding: 8px 10px; margin: 8px 0; font-size: 12px; }
   .ad .guide ol { margin: 4px 0 0 18px; padding: 0; }
   .ad .test { white-space: pre-wrap; font-size: 12px; margin: 6px 0; }
-  .ad .warn { color: #ffcc80; font-size: 12px; }
-  .ad .bar { display: inline-block; height: 6px; border-radius: 3px; background: currentColor; opacity: 0.6; vertical-align: middle; }
+  .ad .bar { display: inline-block; height: 6px; border-radius: 3px; background: currentColor; opacity: 0.58; vertical-align: middle; }
+  .ad details.casting { margin-top: 12px; border-top: 1px solid rgba(128, 128, 128, 0.24); padding-top: 8px; }
+  .ad details.casting > summary { cursor: pointer; font-size: 13px; font-weight: 600; user-select: none; padding: 2px 0; }
+  .ad .cast-item { padding: 6px 0; border-bottom: 1px solid rgba(128, 128, 128, 0.14); }
+  .ad .cast-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+  .ad .cast-note { margin-top: 6px; display: flex; flex-direction: column; gap: 6px; }
+  .ad input[type="text"], .ad select { font: inherit; font-size: 12px; padding: 4px 8px; border-radius: 5px;
+    border: 1px solid rgba(128, 128, 128, 0.5); background: transparent; color: inherit; }
+  @media (prefers-reduced-motion: reduce) { .ad button { transition: none; } }
 `;
 
-export const mountPanel = (container, ctx, { director, evaluator, folium, settings, onRender }) => {
+export const mountPanel = (container, ctx, arg3, arg4 = null) => {
+  const deps = typeof arg3?.getState === 'function'
+    ? { director: arg3, host: arg4, evaluator: null, settings: () => ({ learnTaste: true, beatFx: true, priceIn: 0, priceOut: 0, currency: '¥', devTools: false }) }
+    : (arg3 ?? {});
+  const { director, evaluator = null, settings = () => ({ learnTaste: true, beatFx: true, priceIn: 0, priceOut: 0, currency: '¥', devTools: false }) } = deps;
+
+  const doc = container?.ownerDocument ?? globalThis.document;
+  const el = (tag, text, cls) => {
+    const node = doc.createElement(tag);
+    if (text !== undefined && text !== '') node.textContent = text;
+    if (cls) node.className = cls;
+    return node;
+  };
+
   const money = (value) => {
-    const { priceIn, priceOut, currency } = settings();
+    const { priceIn = 0, priceOut = 0, currency = '¥' } = settings();
     return priceIn + priceOut > 0 ? `，约 ${currency}${(value ?? 0).toFixed(4)}` : '';
   };
-  const style = document.createElement('style');
-  style.textContent = CSS;
-  const root = document.createElement('div');
-  root.className = 'ad';
-  const view = document.createElement('div');
-  const actions = document.createElement('div');
-  actions.className = 'row';
-  const result = document.createElement('div');
-  result.className = 'muted';
-  const testOut = document.createElement('div');
-  testOut.className = 'test';
-  const evalBox = document.createElement('div');
-  root.append(view, actions, result, testOut, evalBox);
+
+  const style = el('style', CSS);
+  const root = el('div', '', 'ad');
+  const view = el('div');
+  const actions = el('div', '', 'row');
+  const result = el('div', '', 'muted');
+  const testOut = el('div', '', 'test');
+  const castingDetails = el('details', '', 'casting');
+  const castingSummary = el('summary', '选角室 · 模组偏好');
+  const castingBody = el('div');
+  castingDetails.append(castingSummary, castingBody);
+  const tasteBox = el('div');
+  const evalBox = el('div');
+
+  root.append(view, actions, result, testOut, castingDetails, tasteBox, evalBox);
   container.append(style, root);
 
-  const button = (label, run) => {
-    const node = document.createElement('button');
-    node.textContent = label;
+  let disposed = false;
+  let pointerHeld = false;
+  let pointerGuardTimer = null;
+  let deferredRender = false;
+  let lastSignature = '';
+  let expandedNoteModeId = null;
+
+  const button = (label, run, cls = '') => {
+    const node = el('button', label, cls);
+    node.type = 'button';
     node.addEventListener('click', async () => {
       result.textContent = '进行中…';
       try {
-        result.textContent = String(await run());
+        const msg = await run();
+        result.textContent = msg ? String(msg) : '';
       } catch (error) {
         result.textContent = `出错：${error?.message ?? error}`;
       }
     });
     return node;
   };
+
   actions.append(
     button('为这首歌决策', () => director.decideNow()),
     button('重新挑选模式', () => director.decideNow({ force: true })),
     button('重新理解整首歌', () => director.decideNow({ force: true, rebrief: true })),
-    button('恢复原来的设置', () => director.restore()),
+    button('恢复原来的设置', () => (director.restoreSnapshot ? director.restoreSnapshot() : director.restore())),
     button('测试连接', async () => {
       testOut.textContent = '测试中…';
       const report = await director.testConnection();
@@ -101,7 +251,7 @@ export const mountPanel = (container, ctx, { director, evaluator, folium, settin
       if (report.chat) {
         lines.push(`对话测试：成功，${report.chat.ms} ms，${report.chat.usage.input + report.chat.usage.output} token`);
         if (report.chat.thought) lines.push('⚠ 模型在“思考”：更贵也更慢。到设置里换一种“关闭思考”的方式，或换个不带思考的模型');
-        if ((report.chat.compat.drop ?? []).length > 0) lines.push(`已自动适配：这个接口不支持 ${report.chat.compat.drop.join('、')}`);
+        if ((report.chat.compat?.drop ?? []).length > 0) lines.push(`已自动适配：这个接口不支持 ${report.chat.compat.drop.join('、')}`);
       } else if (report.chatError) {
         lines.push(`对话测试：失败——${report.chatError}`);
       } else {
@@ -112,193 +262,128 @@ export const mountPanel = (container, ctx, { director, evaluator, folium, settin
     }),
   );
 
-
-  const el = (tag, text, cls) => {
-    const node = document.createElement(tag);
-    if (text !== undefined) node.textContent = text;
-    if (cls) node.className = cls;
-    return node;
+  const labelForMode = (modeId, modesList = []) => {
+    const hit = modesList.find((m) => m.id === modeId);
+    if (hit?.label && hit.label !== modeId) return `${hit.label}（${modeId}）`;
+    if (PROFILES[modeId]) return `${PROFILES[modeId].name}（${modeId}）`;
+    return modeId;
   };
 
-  const render = () => {
-    const { current, next, totals, beat } = director.getState();
-    view.replaceChildren();
-    const values = settings();
-    if (['no-config', 'no-key'].includes(current?.phase) || (!values.model && !values.baseUrl && values.provider === 'custom')) {
-      const guide = el('div', '', 'guide');
-      guide.append(el('div', '第一次使用：'));
-      const steps = el('ol');
-      for (const step of [
-        '打开 设置 → 模组 → AI 歌词动画导演 Plus',
-        '“服务商”选你在用的（任何兼容 OpenAI 接口的都行，列表里没有就选“自定义”填地址）',
-        '填 API 密钥（本机的 Ollama、LM Studio 不用填）',
-        '回到这里点“测试连接”，从列表里挑一个模型名填进设置',
-      ]) steps.append(el('li', step));
-      guide.append(steps);
-      view.append(guide);
+  const renderCastingRoom = (state) => {
+    if (doc.activeElement && castingBody.contains?.(doc.activeElement)) return;
+    castingBody.replaceChildren();
+    const modes = state.modes ?? [];
+    const strategy = state.casting?.strategy ?? 'balanced';
+
+    const stratRow = el('div', '', 'row');
+    stratRow.append(el('span', '整体倾向：', 'muted'));
+    const stratSeg = el('div', '', 'seg');
+    for (const [val, text] of [['balanced', '平衡混排'], ['builtin', '多用内置'], ['mod', '多用模组']]) {
+      const btn = button(text, () => director.setCastingStrategy(val), strategy === val ? 'active' : '');
+      stratSeg.append(btn);
     }
-    if (!current) {
-      view.append(el('div', '现在没有在播放的歌', 'muted'));
-    } else {
-      view.append(el('div', `${current.song.title} - ${current.song.artist}`, 'song'));
-      const status = el('div');
-      status.append(el('span', PHASES[current.phase] ?? current.phase, 'badge'));
-      if (current.message) status.append(el('span', current.message, ['error', 'no-key', 'no-config'].includes(current.phase) ? 'err' : 'muted'));
-      view.append(status);
-      if (current.thought) view.append(el('div', '⚠ 这个模型在“思考”，更贵也更慢：到设置里换一种“关闭思考”的方式，或换个模型', 'warn'));
+    stratRow.append(stratSeg);
+    castingBody.append(stratRow);
 
-      const decision = current.decision;
-      if (decision) {
-        view.append(el('h3', '选择'));
-        view.append(el('div', nameOf(decision.mode), 'mode'));
-        if (decision.reason) view.append(el('div', decision.reason));
-        const applied = current.applied;
-        const ownApply = applied?.mode === decision.mode ? applied : null;
-        const params = ownApply?.written && Object.keys(ownApply.written).length > 0 ? ownApply.written : decision.params;
-        if (params && Object.keys(params).length > 0) view.append(el('div', `参数：${JSON.stringify(params)}`, 'muted'));
-        const fx = ownApply?.fx && Object.keys(ownApply.fx).length > 0 ? ownApply.fx : decision.fx;
-        if (fx && Object.keys(fx).length > 0) {
-          const text = Object.entries(fx)
-            .map(([id, value]) => `${BEAT_EFFECTS[id]?.zh ?? id} ${value.on ? `开 ${value.strength ?? ''}`.trim() : '关'}`)
-            .join('，');
-          view.append(el('div', `鼓点效果：${text}`, 'muted'));
-        } else if (beat && Object.keys(BEAT_EFFECTS).some((id) => id.startsWith(`${decision.mode}.`))) {
-          // The mode has 智能动感 effects but the AI did not set them: say why.
-          let why;
-          if (beat === 'off') why = 'Folia 的智能动感是关的，打开后（歌词样式 → 全局）AI 会一起安排';
-          else if (!values.beatFx) why = '由你自己设；在设置里打开“同时调整智能动感”可交给 AI';
-          else why = '这首是之前定的，没安排鼓点效果；点“重新挑选模式”可让 AI 一起安排';
-          view.append(el('div', `鼓点效果：${why}`, 'muted'));
-        }
-        for (const note of applied?.notes ?? []) view.append(el('div', `· ${note}`, 'muted'));
-        if (decision.confidence) view.append(el('div', `把握 ${pct(decision.confidence)}`, 'muted'));
-        if (current.userMode && current.userMode !== decision.mode) {
-          view.append(el('h3', '你换成的模式'));
-          view.append(el('div', nameOf(current.userMode), 'mode'));
-          const tuned = current.tuned?.mode === current.userMode ? current.tuned : null;
-          if (tuned?.reason) view.append(el('div', tuned.reason));
-          const mine = applied?.mode === current.userMode && Object.keys(applied.written ?? {}).length > 0 ? applied.written : tuned?.params;
-          if (mine && Object.keys(mine).length > 0) view.append(el('div', `参数（AI 按这首歌调的）：${JSON.stringify(mine)}`, 'muted'));
-          else if (current.phase !== 'tuning') view.append(el('div', '参数：沿用这个模式现有的设置', 'muted'));
-        }
-        if (current.tasteUsed) view.append(el('div', `参考了 ${current.tasteUsed} 条你在相似歌上的口味记录`, 'muted'));
-        if (values.learnTaste && current.brief) {
-          const verdict = el('div', '', 'row');
-          verdict.append(
-            button('👍 合适', () => director.feedback('up')),
-            button('👎 不合适，换一个', () => director.feedback('down')),
-          );
-          view.append(verdict);
-        }
-      }
-
-      const brief = current.brief;
-      if (brief) {
-        view.append(el('h3', '歌曲简报'));
-        if (brief.summary) view.append(el('div', brief.summary));
-        view.append(el('div', `情绪：${(brief.mood ?? []).join('、')}　标签：${(brief.tags ?? []).join('、')}`, 'muted'));
-        if (brief.arc) view.append(el('div', `走势：${brief.arc}`, 'muted'));
-        if (brief.contrast) view.append(el('div', `反差：${brief.contrast}`, 'muted'));
-        if (brief.visual) {
-          const table = el('table');
-          for (const [axis, label] of Object.entries(AXES)) {
-            const value = Number(brief.visual[axis]) || 0;
-            const tr = el('tr');
-            const bar = el('span', '', 'bar');
-            bar.style.width = `${Math.round(value * 120)}px`;
-            const cell = el('td');
-            cell.append(bar, el('span', ` ${pct(value)}`, 'muted'));
-            tr.append(el('td', label), cell);
-            table.append(tr);
-          }
-          view.append(table);
-        }
-        view.append(el('div', `${brief.known ? '模型认识这首歌' : '模型不认识这首歌，只凭歌词判断'}　把握 ${pct(brief.confidence)}`, 'muted'));
-      }
-
-      if (current.ranked?.length) {
-        view.append(el('h3', '本地打分（前 5，不满意可以直接换）'));
-        const showing = current.userMode ?? current.decision?.mode;
-        const table = el('table');
-        for (const item of current.ranked.slice(0, 5)) {
-          const tr = el('tr');
-          const pick = el('td');
-          if (item.id === showing) pick.append(el('span', '当前', 'muted'));
-          else pick.append(button('换成', () => director.chooseMode(item.id)));
-          tr.append(
-            el('td', nameOf(item.id)),
-            el('td', item.score.toFixed(3)),
-            el('td', [...item.why.fit.map((tag) => `+${tag}`), ...item.why.avoid.map((tag) => `−${tag}`)].join(' '), 'muted'),
-            pick,
-          );
-          table.append(tr);
-        }
-        view.append(table);
-      }
-
-      if (current.prepared) view.append(el('div', '这首歌是提前准备好的，切歌时直接套用', 'muted'));
-
-      if (next) {
-        view.append(el('h3', '下一首'));
-        const row = el('div');
-        row.append(el('span', PHASES[next.phase] ?? next.phase, 'badge'), el('span', `${next.song.title} - ${next.song.artist}`));
-        view.append(row);
-        if (next.decision) view.append(el('div', `→ ${nameOf(next.decision.mode)}${next.decision.reason ? `：${next.decision.reason}` : ''}`, 'muted'));
-        else if (next.message) view.append(el('div', next.message, next.phase === 'error' ? 'err' : 'muted'));
-      }
-
-      const usage = current.usage;
-      view.append(el('h3', '花费'));
-      view.append(el('div', usage.calls > 0
-        ? `本首：${usage.calls} 次调用，输入 ${usage.input}（缓存 ${usage.cached}）/ 输出 ${usage.output} token${money(usage.cost)}`
-        : '本首：0 次调用', 'muted'));
-      if (next?.usage?.calls > 0) {
-        view.append(el('div', `提前准备下一首：${next.usage.calls} 次调用，输入 ${next.usage.input} / 输出 ${next.usage.output} token${money(next.usage.cost)}`, 'muted'));
-      }
+    if (state.describingMods) {
+      castingBody.append(el('div', '正在后台静默认识新安装的模组…', 'muted'));
     }
-    view.append(el('div', `累计：${totals.calls} 次调用，输入 ${totals.input} / 输出 ${totals.output} token${money(totals.cost)}`, 'muted'));
-    renderTaste(values);
-    renderEval();
+
+    for (const mode of modes) {
+      const item = el('div', '', 'cast-item');
+      const head = el('div', '', 'cast-head');
+      const titleWrap = el('div');
+      const srcBadge = SOURCE_BADGES[mode.source === 'custom' ? (mode.baseSource ?? 'custom') : mode.source] ?? '内置';
+      titleWrap.append(
+        el('span', mode.label || mode.id),
+        el('span', ` · ${srcBadge}`, 'muted'),
+        mode.note ? el('span', ` · “${mode.note}”`, 'muted') : null,
+      );
+
+      const ctrlWrap = el('div', '', 'row');
+      ctrlWrap.style.margin = '0';
+      const seg = el('div', '', 'seg');
+      for (const [st, label] of [['fav', '⭐ 常用'], ['normal', '普通'], ['ban', '🚫 不用']]) {
+        const curStatus = mode.status ?? 'normal';
+        seg.append(button(label, () => director.setCastingPref(mode.id, { status: st }), curStatus === st ? 'active' : ''));
+      }
+      const noteToggle = el('button', expandedNoteModeId === mode.id ? '收起' : '备注');
+      noteToggle.type = 'button';
+      noteToggle.addEventListener('click', () => {
+        expandedNoteModeId = expandedNoteModeId === mode.id ? null : mode.id;
+        lastSignature = '';
+        flushRender();
+      });
+      ctrlWrap.append(seg, noteToggle);
+      head.append(titleWrap, ctrlWrap);
+      item.append(head);
+
+      if (expandedNoteModeId === mode.id) {
+        const noteBox = el('div', '', 'cast-note');
+        const input = el('input');
+        input.type = 'text';
+        input.value = mode.note ?? '';
+        input.setAttribute('placeholder', '告诉 AI 它适合什么歌（例如：古风慢歌、赛博电音）');
+
+        const saveBtn = button('保存备注', async () => {
+          expandedNoteModeId = null;
+          return director.setCastingPref(mode.id, { note: input.value });
+        });
+        const row = el('div', '', 'row');
+        row.style.margin = '0';
+        row.append(input, saveBtn);
+        noteBox.append(row);
+        item.append(noteBox);
+      }
+
+      castingBody.append(item);
+    }
+
+    const bottomActions = el('div', '', 'row');
+    bottomActions.append(
+      button('让 AI 重新认识新模组', () => director.redescribeMods()),
+      button('导入旧版记忆', () => director.importLegacyData()),
+    );
+    castingBody.append(bottomActions);
   };
 
-  /* M5: what has been learnt, newest first, with a way to start over. */
-  const tasteBox = document.createElement('div');
-  root.insertBefore(tasteBox, evalBox);
-  const clearTaste = button('清除口味记录', () => director.clearTaste());
-  const renderTaste = (values) => {
+  const clearTasteBtn = button('清除口味记录', () => director.clearTaste());
+  const renderTaste = (values, modes) => {
     tasteBox.replaceChildren();
-    if (!values.learnTaste) return;
-    const { items, summary } = director.getTaste();
+    if (!values.learnTaste || typeof director.getTaste !== 'function') return;
+    const { items = [], summary = '' } = director.getTaste();
     tasteBox.append(el('h3', `你的口味（${items.length} 条记录）`));
     if (items.length === 0) {
       tasteBox.append(el('div', '还没有记录。手动换模式（停留 8 秒以上）、点 👍 / 👎 都会记下来，之后相似的歌会参考。', 'muted'));
       return;
     }
     if (summary) tasteBox.append(el('div', summary));
-    for (const item of items.slice(-5).reverse()) tasteBox.append(el('div', `· ${describeItem(item, nameOf)}`, 'muted'));
+    const shortName = (id) => modes.find((m) => m.id === id)?.label ?? PROFILES[id]?.name ?? id;
+    for (const item of items.slice(-5).reverse()) {
+      tasteBox.append(el('div', `· ${describeItem(item, shortName)}`, 'muted'));
+    }
     const row = el('div', '', 'row');
-    row.append(clearTaste);
+    row.append(clearTasteBtn);
     tasteBox.append(row);
   };
 
-  /* Developer tool: the evaluation set (settings → 显示评测工具). */
-  const evalOut = document.createElement('div');
-  evalOut.className = 'test';
-  const evalActions = document.createElement('div');
-  evalActions.className = 'row';
-  evalActions.append(
-    button('运行评测', () => evaluator.evaluate()),
-    button('重新理解后评测', () => evaluator.evaluate({ rebrief: true })),
-    button('复制评测结果（JSON）', async () => {
-      const report = await evaluator.getReport();
-      if (!report) return '还没有评测结果';
-      await navigator.clipboard.writeText(JSON.stringify(report, null, 1));
-      return '已复制到剪贴板';
-    }),
-  );
-  const renderEval = () => {
+  const evalOut = el('div', '', 'test');
+  const evalActions = el('div', '', 'row');
+  if (evaluator) {
+    evalActions.append(
+      button('运行评测', () => evaluator.evaluate()),
+      button('重新理解后评测', () => evaluator.evaluate({ rebrief: true })),
+      button('复制评测结果（JSON）', async () => {
+        const report = await evaluator.getReport();
+        if (!report) return '还没有评测结果';
+        await globalThis.navigator?.clipboard?.writeText(JSON.stringify(report, null, 1));
+        return '已复制到剪贴板';
+      }),
+    );
+  }
+  const renderEval = (values, modes) => {
     evalBox.replaceChildren();
-    if (!evaluator || !settings().devTools) return;
+    if (!evaluator || !values.devTools) return;
     evalBox.append(el('h3', '评测集（开发者）'), evalActions, evalOut);
     const run = evaluator.getRun();
     if (!run) {
@@ -318,13 +403,244 @@ export const mountPanel = (container, ctx, { director, evaluator, folium, settin
     for (const row of run.rows) {
       lines.push(row.error
         ? `✗ ${row.title}：${row.error}`
-        : `${row.hit ? '✓' : '✗'} ${row.title} → ${nameOf(row.decision.mode)}（可接受：${row.accept.join('、')}；本地前三 ${row.top.slice(0, 3).map((item) => item.id).join('、')}）`);
+        : `${row.hit ? '✓' : '✗'} ${row.title} → ${labelForMode(row.decision.mode, modes)}（可接受：${row.accept.join('、')}；本地前三 ${row.top.slice(0, 3).map((item) => item.id).join('、')}）`);
     }
     evalOut.textContent = lines.filter(Boolean).join('\n');
   };
 
-  const stop = onRender(render);
-  ctx.every(1000, render);
-  render();
-  return stop;
+  const flushRender = () => {
+    if (disposed) return;
+    if (pointerHeld) {
+      deferredRender = true;
+      return;
+    }
+    deferredRender = false;
+
+    const state = director.getState();
+    const values = settings();
+    const tasteCount = values.learnTaste && typeof director.getTaste === 'function' ? director.getTaste().items.length : 0;
+    const evalRun = evaluator && values.devTools ? evaluator.getRun() : null;
+    const sig = computeRenderSignature(state, {
+      tasteCount,
+      noteId: expandedNoteModeId,
+      evalDone: evalRun ? `${evalRun.running}:${evalRun.done}` : '',
+    });
+
+    const isTransient = TRANSIENT_PHASES.has(state.current?.phase)
+      || TRANSIENT_PHASES.has(state.next?.phase)
+      || Boolean(state.describingMods)
+      || Boolean(evalRun?.running);
+    syncSharedPoller(flushRender, isTransient);
+
+    if (sig === lastSignature) return;
+    lastSignature = sig;
+
+    const { current, next, totals, beat, intensity, modes = [] } = state;
+    const modeName = (id) => labelForMode(id, modes);
+    view.replaceChildren();
+
+    if (['no-config', 'no-key'].includes(current?.phase) || (!values.model && !values.baseUrl && values.provider === 'custom')) {
+      const guide = el('div', '', 'guide');
+      guide.append(el('div', '第一次使用：'));
+      const steps = el('ol');
+      for (const step of [
+        '打开 设置 → 模组 → AI 歌词动画导演 Plus',
+        '“服务商”选你在用的（任何兼容 OpenAI 接口的都行，列表里没有就选“自定义”填地址）',
+        '填 API 密钥（本机的 Ollama、LM Studio 不用填）',
+        '回到这里点“测试连接”，从列表里挑一个模型名填进设置',
+      ]) steps.append(el('li', step));
+      guide.append(steps);
+      view.append(guide);
+    }
+
+    if (!current) {
+      view.append(el('div', '现在没有在播放的歌', 'muted'));
+    } else {
+      view.append(el('div', `${current.song.title} - ${current.song.artist}`, 'song'));
+
+      const statusRow = el('div', '', 'status-line');
+      statusRow.append(el('span', PHASES[current.phase] ?? current.phase, 'badge'));
+
+      const shownIntensity = current.decision?.intensity ?? intensity ?? 'normal';
+      if (INTENSITY_LABELS[shownIntensity]) {
+        statusRow.append(el('span', INTENSITY_LABELS[shownIntensity], 'tag-soft'));
+      }
+      const audioLabel = AUDIO_BADGES[current.audioBadge ?? 'lyrics-only'] ?? AUDIO_BADGES['lyrics-only'];
+      statusRow.append(el('span', `· ${audioLabel}`, 'tag-soft'));
+      view.append(statusRow);
+
+      if (current.message) {
+        view.append(el('div', current.message, ['error', 'no-key', 'no-config'].includes(current.phase) ? 'err' : 'muted'));
+      }
+      if (current.thought) {
+        view.append(el('div', '⚠ 这个模型在“思考”，更贵也更慢：到设置里换一种“关闭思考”的方式，或换个模型', 'warn'));
+      }
+
+      const decision = current.decision;
+      if (decision) {
+        view.append(el('h3', '当前舞台'));
+        view.append(el('div', modeName(decision.mode), 'mode'));
+        if (decision.reason) view.append(el('div', decision.reason));
+
+        const applied = current.applied;
+        const ownApply = applied?.mode === decision.mode ? applied : null;
+        const params = ownApply?.written && Object.keys(ownApply.written).length > 0 ? ownApply.written : decision.params;
+        if (params && Object.keys(params).length > 0) {
+          view.append(el('div', `参数：${JSON.stringify(params)}`, 'muted'));
+        }
+
+        const fx = ownApply?.fx && Object.keys(ownApply.fx).length > 0 ? ownApply.fx : decision.fx;
+        if (fx && Object.keys(fx).length > 0) {
+          const text = Object.entries(fx).map(([id, val]) => formatFxEntry(id, val)).join('，');
+          view.append(el('div', `鼓点效果：${text}`, 'muted'));
+        } else if (beat && Object.keys(BEAT_EFFECTS).some((id) => id.startsWith(`${decision.mode}.`))) {
+          let why;
+          if (beat === 'off') why = 'Folia 的智能动感是关的，打开后（歌词样式 → 全局）AI 会一起安排';
+          else if (!values.beatFx) why = '由你自己设；在设置里打开“同时调整智能动感”可交给 AI';
+          else why = '这首是之前定的，没安排鼓点效果；点“重新挑选模式”可让 AI 一起安排';
+          view.append(el('div', `鼓点效果：${why}`, 'muted'));
+        }
+
+        for (const note of applied?.notes ?? []) view.append(el('div', `· ${note}`, 'muted'));
+        if (decision.confidence) view.append(el('div', `把握 ${pct(decision.confidence)}`, 'muted'));
+
+        if (current.userMode && current.userMode !== decision.mode) {
+          view.append(el('h3', '你换成的模式'));
+          view.append(el('div', modeName(current.userMode), 'mode'));
+          const tuned = current.tuned?.mode === current.userMode ? current.tuned : null;
+          if (tuned?.reason) view.append(el('div', tuned.reason));
+          const mine = applied?.mode === current.userMode && Object.keys(applied.written ?? {}).length > 0 ? applied.written : tuned?.params;
+          if (mine && Object.keys(mine).length > 0) view.append(el('div', `参数（AI 按这首歌调的）：${JSON.stringify(mine)}`, 'muted'));
+          else if (current.phase !== 'tuning') view.append(el('div', '参数：沿用这个模式现有的设置', 'muted'));
+        }
+
+        if (current.tasteUsed) view.append(el('div', `参考了 ${current.tasteUsed} 条你在相似歌上的口味记录`, 'muted'));
+      }
+
+      const quickRow = el('div', '', 'row');
+      quickRow.append(
+        button(current.locked ? '🔓 取消锁定' : '📌 锁定这首歌', () => director.toggleLockCurrent(), current.locked ? 'active' : ''),
+      );
+      if (decision && values.learnTaste && current.brief) {
+        quickRow.append(
+          button('👍 合适', () => director.feedback('up')),
+          button('👎 不合适，换一个', () => director.feedback('down')),
+        );
+      }
+      view.append(quickRow);
+
+      const brief = current.brief;
+      if (brief) {
+        view.append(el('h3', '歌曲简报'));
+        if (brief.summary) view.append(el('div', brief.summary));
+        view.append(el('div', `情绪：${(brief.mood ?? []).join('、')}　标签：${(brief.tags ?? []).join('、')}`, 'muted'));
+        if (brief.arc) view.append(el('div', `走势：${brief.arc}`, 'muted'));
+        if (brief.contrast) view.append(el('div', `反差：${brief.contrast}`, 'muted'));
+        if (brief.visual) {
+          const table = el('table');
+          for (const [axis, label] of Object.entries(AXES)) {
+            const value = Number(brief.visual[axis]) || 0;
+            const tr = el('tr');
+            const bar = el('span', '', 'bar');
+            bar.style.width = `${Math.round(value * 110)}px`;
+            const cell = el('td');
+            cell.append(bar, el('span', ` ${pct(value)}`, 'muted'));
+            tr.append(el('td', label), cell);
+            table.append(tr);
+          }
+          view.append(table);
+        }
+        view.append(el('div', `${brief.known ? '模型认识这首歌' : '按歌词与听感综合判断'}　把握 ${pct(brief.confidence)}`, 'muted'));
+      }
+
+      if (current.ranked?.length) {
+        view.append(el('h3', '本地打分（前 5，不满意可以直接换）'));
+        const showing = current.userMode ?? current.decision?.mode;
+        const table = el('table');
+        for (const item of current.ranked.slice(0, 5)) {
+          const tr = el('tr');
+          const pick = el('td');
+          if (item.id === showing) pick.append(el('span', '当前', 'muted'));
+          else pick.append(button('换成', () => director.chooseMode(item.id)));
+          const whyFit = item.why?.fit ?? [];
+          const whyAvoid = item.why?.avoid ?? [];
+          tr.append(
+            el('td', modeName(item.id)),
+            el('td', item.score.toFixed(3)),
+            el('td', [...whyFit.map((tag) => `+${tag}`), ...whyAvoid.map((tag) => `−${tag}`)].join(' '), 'muted'),
+            pick,
+          );
+          table.append(tr);
+        }
+        view.append(table);
+      }
+
+      if (current.prepared) view.append(el('div', '这首歌是提前准备好的，切歌时直接套用', 'muted'));
+
+      if (next) {
+        view.append(el('h3', '下一首'));
+        const row = el('div');
+        row.append(el('span', PHASES[next.phase] ?? next.phase, 'badge'), el('span', ` ${next.song.title} - ${next.song.artist}`));
+        view.append(row);
+        if (next.decision) view.append(el('div', `→ ${modeName(next.decision.mode)}${next.decision.reason ? `：${next.decision.reason}` : ''}`, 'muted'));
+        else if (next.message) view.append(el('div', next.message, next.phase === 'error' ? 'err' : 'muted'));
+      }
+
+      const usage = current.usage ?? { calls: 0, input: 0, output: 0, cached: 0, cost: 0 };
+      view.append(el('h3', '花费'));
+      view.append(el('div', usage.calls > 0
+        ? `本首：${usage.calls} 次调用，输入 ${usage.input}（缓存 ${usage.cached}）/ 输出 ${usage.output} token${money(usage.cost)}`
+        : '本首：0 次调用', 'muted'));
+      if (next?.usage?.calls > 0) {
+        view.append(el('div', `提前准备下一首：${next.usage.calls} 次调用，输入 ${next.usage.input} / 输出 ${next.usage.output} token${money(next.usage.cost)}`, 'muted'));
+      }
+    }
+
+    view.append(el('div', `累计：${totals?.calls ?? 0} 次调用，输入 ${totals?.input ?? 0} / 输出 ${totals?.output ?? 0} token${money(totals?.cost ?? 0)}`, 'muted'));
+    renderCastingRoom(state);
+    renderTaste(values, modes);
+    renderEval(values, modes);
+  };
+
+  const releasePointerHold = () => {
+    if (pointerGuardTimer) {
+      clearTimeout(pointerGuardTimer);
+      pointerGuardTimer = null;
+    }
+    if (!pointerHeld) return;
+    pointerHeld = false;
+    if (deferredRender) flushRender();
+  };
+
+  root.addEventListener('pointerdown', () => {
+    pointerHeld = true;
+    if (pointerGuardTimer) clearTimeout(pointerGuardTimer);
+    pointerGuardTimer = setTimeout(() => {
+      pointerGuardTimer = null;
+      pointerHeld = false;
+      if (deferredRender) flushRender();
+    }, POINTER_HOLD_MAX_MS);
+    pointerGuardTimer.unref?.();
+  });
+  root.addEventListener('pointerup', releasePointerHold);
+  root.addEventListener('pointercancel', releasePointerHold);
+
+  const unsubDirector = typeof director.onRender === 'function'
+    ? director.onRender(flushRender)
+    : (typeof deps.onRender === 'function' ? deps.onRender(flushRender) : () => {});
+
+  const cleanup = () => {
+    if (disposed) return;
+    disposed = true;
+    syncSharedPoller(flushRender, false);
+    if (pointerGuardTimer) {
+      clearTimeout(pointerGuardTimer);
+      pointerGuardTimer = null;
+    }
+    unsubDirector?.();
+  };
+  ctx?.onDispose?.(cleanup);
+
+  flushRender();
+  return cleanup;
 };

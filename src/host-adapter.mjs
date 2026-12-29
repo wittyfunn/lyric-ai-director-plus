@@ -1,6 +1,5 @@
 // Host adapter for Folium 2.x (backward-compatible with Folium >= 1.8).
-// Uses public `folium.visualizer` exclusively (zero `folium.internals`), passes
-// dynamic `tuning` and `beatEffects` (with `parts`) schemas through, supports
+// Uses public `folium.visualizer` exclusively, passes dynamic `tuning` and `beatEffects` (with `parts`) schemas through, supports
 // Folium 2.1 `animationIntensity`, diffs every write to preserve rate-limit
 // budget, and records on-demand lazy snapshots before mutating any key.
 

@@ -1,8 +1,8 @@
-/// <reference path="../m0-probe/folium.d.ts" />
-// AI 歌词动画导演 Plus — entry point. Wires settings, events, the panel and the
-// commands to the director. See DESIGN.md for the plan and M0 findings.
+// AI 歌词动画导演 Plus 2.0（听感双核版）— Folium 2 client entry point.
+// Wires settings, live audio perception `stageLayers`, dual visualizer events,
+// player panel tab, and commands to the dual-core director.
 
-import { createHostAdapter } from './host-adapter.mjs';
+import { isHostSupported, createHostAdapter } from './host-adapter.mjs';
 import { createStore } from './store.mjs';
 import { createDirector } from './director.mjs';
 import { createEvaluator } from './evaluate.mjs';
@@ -33,20 +33,27 @@ const SETTINGS = [
       { value: 'thinking', label: T('thinking: disabled（DeepSeek、智谱、豆包）', 'thinking: disabled') },
       { value: 'enable_thinking', label: T('enable_thinking: false（通义千问、硅基流动）', 'enable_thinking: false') },
       { value: 'reasoning_effort', label: T('reasoning_effort: low（OpenAI、Gemini）', 'reasoning_effort: low') },
+      { value: 'reasoning_effort_none', label: T('reasoning_effort: none（OpenAI 新模型、Gemini）', 'reasoning_effort: none') },
       { value: 'none', label: T('不发送（模型本身不思考时）', 'Send nothing') },
     ] },
   { key: 'temperature', type: 'number', group: T('接口', 'API'), label: T('温度', 'Temperature'),
     description: T('越低越稳定', 'Lower is steadier'), defaultValue: 0.3, min: 0, max: 1, step: 0.05 },
   { key: 'autoDecide', type: 'boolean', group: T('行为', 'Behaviour'), label: T('换歌时自动决策', 'Decide on every song change'), defaultValue: true },
   { key: 'applyParams', type: 'boolean', group: T('行为', 'Behaviour'), label: T('同时调整参数', 'Apply parameters too'),
-    description: T('关闭则只切换模式。第一次改动前会保存快照，可以随时恢复', 'Off: switch the mode only'), defaultValue: true },
+    description: T('关闭则只切换模式。第一次改动前会自动按需快照，随时可恢复原样', 'Off: switch the mode only'), defaultValue: true },
   { key: 'beatFx', type: 'boolean', group: T('行为', 'Behaviour'), label: T('同时调整智能动感（鼓点效果）', 'Set beat effects too'),
-    description: T('需要先在 Folia 的歌词样式→全局里打开智能动感。AI 会为每首歌决定当前模式的鼓点效果（如凝彩的墨染奥行）开不开、多强', 'Needs Smart beat on in Folia'), defaultValue: true },
+    description: T('需要先在 Folia 的歌词样式→全局里打开智能动感。AI 会按歌曲节奏安排鼓点与分部强度', 'Needs Smart beat on in Folia'), defaultValue: true },
+  { key: 'adjustIntensity', type: 'boolean', group: T('行为', 'Behaviour'), label: T('同时调整全局动效强度', 'Adjust animation intensity too'),
+    description: T('按歌曲动静与情绪自动切换 宁静 / 正常 / 狂热；你在播放器里手动调过动效强度后本首自动让步', 'Switch between calm / normal / chaotic per song'), defaultValue: true },
+  { key: 'audioProbe', type: 'boolean', group: T('听感与模组', 'Audio & Mods'), label: T('开启真实听感感知与听后校准', 'Enable live audio perception & recalibration'),
+    description: T('静默感知歌曲真实能量与低频鼓点（零画面开销，绝不上传音频），自动纠正“丧词快歌”纯文字误判', 'Perceives live energy locally to fix lyrics-only misjudgments'), defaultValue: true },
+  { key: 'describeMods', type: 'boolean', group: T('听感与模组', 'Audio & Mods'), label: T('自动认识新安装的第三方模组', 'Auto-recognize new third-party mods'),
+    description: T('检测到未收录的第三方歌词模组时，在后台静默生成一次视觉画像并持久缓存，绝不卡切歌', 'Recognize unknown third-party mods silently in background'), defaultValue: true },
   { key: 'learnTaste', type: 'boolean', group: T('行为', 'Behaviour'), label: T('学习我的口味', 'Learn my taste'),
     description: T('手动换模式、点 👍 / 👎 会被记下（最近 30 条），之后相似的歌会参考。可在面板里清除', 'Manual switches and 👍 / 👎 shape later picks'), defaultValue: true },
   { key: 'remember', type: 'boolean', group: T('行为', 'Behaviour'), label: T('记住每首歌的选择', 'Remember each song'), defaultValue: true },
   { key: 'prefetch', type: 'boolean', group: T('行为', 'Behaviour'), label: T('提前为下一首做准备', 'Prepare the next song'),
-    description: T('当前这首放着时就先决定好队列里的下一首，切歌瞬间直接套用（只支持在线歌曲，需要打开“记住每首歌的选择”）', 'Decide the next queued song in the background'), defaultValue: true },
+    description: T('当前这首放着时就先决定好队列里的下一首，切歌瞬间直接防撞套用', 'Decide the next queued song in the background'), defaultValue: true },
   { key: 'economy', type: 'boolean', group: T('行为', 'Behaviour'), label: T('省钱模式', 'Economy mode'),
     description: T('本地打分第一名明显领先时跳过第 2 步', 'Skip step 2 when the local ranking is clear'), defaultValue: false },
   { key: 'userHint', type: 'text', group: T('行为', 'Behaviour'), label: T('偏好提示（可选）', 'Preference hint'),
@@ -58,14 +65,13 @@ const SETTINGS = [
   { key: 'priceIn', type: 'number', group: T('花费显示', 'Cost'), label: T('输入单价（每百万 token）', 'Input price per 1M tokens'),
     description: T('照服务商价格页填，只用于面板估算花费；填 0 只显示 token 数', 'From the price page of your provider; 0 shows tokens only'), defaultValue: 0, min: 0, max: 200, step: 0.01 },
   { key: 'priceOut', type: 'number', group: T('花费显示', 'Cost'), label: T('输出单价（每百万 token）', 'Output price per 1M tokens'), defaultValue: 0, min: 0, max: 400, step: 0.01 },
-  // Only in a developer build (node dev/build.mjs --dev); the release has no evaluator.
   ...(createEvaluator ? [{ key: 'devTools', type: 'boolean', group: T('开发者', 'Developer'), label: T('显示评测工具', 'Show evaluation tools'),
     description: T('在面板和命令面板里加“评测”：用内置的 42 首歌跑一遍，看选择和人工标注对得上多少。一次约 60 次调用', 'Run the built-in 42-song evaluation; about 60 calls'), defaultValue: false }] : []),
 ];
 
 export default async function activate(folium) {
-  if ((folium.host?.folium?.minor ?? 0) < 8) {
-    folium.ui.toast('AI 歌词动画导演 Plus 需要 Folium 1.8 或更新版本的 Folia', { type: 'error' });
+  if (!isHostSupported(folium)) {
+    folium.ui?.toast?.('AI 歌词动画导演 Plus 2.0 需要 Folia 0.8.0（Folium 2 / 1.8+）或更新版本', { type: 'error' });
     return undefined;
   }
 
@@ -75,6 +81,7 @@ export default async function activate(folium) {
     description: T('选服务商、填模型名和 API 密钥，然后在播放器面板「AI 导演」里点“测试连接”', 'Pick a provider, model and key, then "Test connection" in the panel'),
     settings: SETTINGS,
   });
+
   const settings = () => {
     const values = section.settings.get();
     return {
@@ -86,6 +93,9 @@ export default async function activate(folium) {
       autoDecide: values.autoDecide !== false,
       applyParams: values.applyParams !== false,
       beatFx: values.beatFx !== false,
+      adjustIntensity: values.adjustIntensity !== false,
+      audioProbe: values.audioProbe !== false,
+      describeMods: values.describeMods !== false,
       learnTaste: values.learnTaste !== false,
       remember: values.remember !== false,
       prefetch: values.prefetch !== false,
@@ -98,7 +108,6 @@ export default async function activate(folium) {
     };
   };
 
-  const renderers = new Set();
   const host = createHostAdapter(folium);
   const store = createStore(folium.storage, folium.log);
   const director = createDirector({
@@ -106,16 +115,17 @@ export default async function activate(folium) {
     host,
     store,
     settings,
-    onChange: () => renderers.forEach((render) => render()),
   });
   const evaluator = createEvaluator?.({ folium, store, settings, ...director.forEvaluation() }) ?? null;
 
   folium.events.on('playback.songChanged', ({ song }) => director.onSongChanged(song));
   folium.events.on('lyrics.loaded', ({ song, lines }) => director.onLyricsLoaded(song, lines));
   folium.events.on('theme.changed', ({ theme }) => director.onThemeChanged(theme));
-  folium.events.on('visualizer.modeChanged', ({ mode, origin }) => director.onModeChanged(mode, origin));
+  host.onModeChanged((mode, origin) => director.onModeChanged(mode, origin));
+  host.onAnimationIntensityChanged((intensity, origin) => director.onAnimationIntensityChanged(intensity, origin));
   folium.events.on('playback.queueChanged', () => director.onQueueChanged());
   folium.events.on('playback.loopModeChanged', () => director.onQueueChanged());
+
   folium.secrets.subscribe((key) => {
     if (key === 'apiKey') director.onSetupChanged();
   });
@@ -125,19 +135,26 @@ export default async function activate(folium) {
     syncEvalCommand();
   });
 
+  if (folium.registries.stageLayers?.register) {
+    folium.registries.stageLayers.register({
+      id: 'audio-probe',
+      slot: 'player.stage.back',
+      interactive: false,
+      mount: (container, ctx) => director.audioProbe.mount(container, ctx),
+    });
+  }
+
   folium.registries.playerPanelTabs.register({
     id: PANEL_ID,
     label: T('AI 导演', 'AI director'),
+    icon: 'sparkles',
     order: 600,
     mount: (container, ctx) => mountPanel(container, ctx, {
       director,
+      host,
       evaluator,
       folium,
       settings,
-      onRender: (render) => {
-        renderers.add(render);
-        return () => renderers.delete(render);
-      },
     }),
   });
 
@@ -148,6 +165,7 @@ export default async function activate(folium) {
     run,
   });
   command('decide', 'AI 导演 Plus：为这首歌决策', 'AI director Plus: decide this song', () => director.decideNow());
+  command('lock', 'AI 导演 Plus：锁定 / 取消锁定这首歌的模式 📌', 'AI director Plus: lock / unlock this song 📌', () => director.toggleLockCurrent(), ['锁定', 'lock']);
   command('like', 'AI 导演 Plus：这个模式合适 👍', 'AI director Plus: this fits 👍', () => director.feedback('up'), ['喜欢', '合适']);
   command('dislike', 'AI 导演 Plus：不合适，换一个 👎', 'AI director Plus: does not fit, pick another 👎', () => director.feedback('down'), ['不喜欢', '换']);
   command('redecide', 'AI 导演 Plus：重新挑选模式', 'AI director Plus: pick again', () => director.decideNow({ force: true }), ['重新']);
@@ -158,7 +176,7 @@ export default async function activate(folium) {
     if (!report.chat) return report.modelsError ? `获取模型失败：${report.modelsError}` : `连接正常，可用模型 ${report.models?.length ?? 0} 个，请在设置里填模型名`;
     return `连接正常：${report.chat.ms} ms${report.chat.thought ? '，但模型在“思考”，建议换一种关闭思考的方式' : ''}`;
   }, ['测试', '连接']);
-  // About 60 calls a run: listed only while the developer switch is on.
+
   let evalCommand = null;
   const syncEvalCommand = () => {
     if (settings().devTools && !evalCommand) {
@@ -169,13 +187,13 @@ export default async function activate(folium) {
     }
   };
   syncEvalCommand();
-  command('restore', 'AI 导演 Plus：恢复原来的设置', 'AI director Plus: restore my settings', () => director.restore(), ['恢复', '还原']);
+
+  command('restore', 'AI 导演 Plus：恢复原来的设置', 'AI director Plus: restore my settings', () => director.restoreSnapshot(), ['恢复', '还原']);
   command('open', 'AI 导演 Plus：打开面板', 'AI director Plus: open panel', () => {
     folium.ui.openPlayerPanel(PANEL_ID);
     return '已打开';
   }, ['面板']);
 
-  // Not awaited: the first song may wait for a lyric gap, and activation must not.
   director.start().catch((error) => folium.log.warn('启动时处理当前歌曲出错', { message: String(error?.message ?? error) }));
-  return () => director.dispose();
+  return () => director.stop();
 }

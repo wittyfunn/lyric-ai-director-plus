@@ -12,6 +12,9 @@ import { BRIEF_SYSTEM, buildBriefUser, buildBriefMessages, parseBrief, DECIDE_SY
 import { readHostAnalysis, createAudioProbe, detectContradiction, summarizeAudioFingerprint } from '../src/audio-probe.mjs';
 import { isSafeMoment, createDirector } from '../src/director.mjs';
 import { parseLegacyData, mergeLegacyIntoStore, pickAndReadLegacyFile } from '../src/import.mjs';
+import { mountPanel, computeRenderSignature } from '../src/panel.mjs';
+import activateClient from '../src/client.mjs';
+import fs from 'node:fs';
 import { addFeedback, briefPrint, similarity, tasteBias, similarExamples, tasteSummary, describeItem, emptyTaste, TASTE_MAX } from '../src/taste.mjs';
 import { chatJson, listModels, usageOf } from '../src/llm.mjs';
 import { endpointUrl, thinkingMethodFor, baseUrlFor, isLocalUrl, THINKING_OFF, PROVIDERS } from '../src/providers.mjs';
@@ -1184,6 +1187,238 @@ test('Task 7: director timeout fallback, 3-state anti-repeat routing, rapid choo
   assert.equal(hostState.intensity, 'calm', 'user-overridden animationIntensity preserved');
 
   director.stop();
+});
+
+const createMiniDom = () => {
+  const makeNode = (tag, doc) => {
+    const listeners = new Map();
+    const node = {
+      tagName: String(tag).toUpperCase(),
+      ownerDocument: doc,
+      className: '',
+      style: {},
+      type: '',
+      value: '',
+      open: false,
+      disabled: false,
+      dataset: {},
+      children: [],
+      parentNode: null,
+      _text: '',
+      get textContent() {
+        if (this.children.length === 0) return this._text;
+        return this._text + this.children.map((c) => c.textContent).join('');
+      },
+      set textContent(val) {
+        this._text = String(val ?? '');
+        this.children = [];
+      },
+      append(...items) {
+        for (const item of items) {
+          if (item === null || item === undefined) continue;
+          const child = typeof item === 'string' ? makeNode('#text', doc) : item;
+          if (typeof item === 'string') child._text = item;
+          child.parentNode = this;
+          this.children.push(child);
+        }
+      },
+      appendChild(child) { this.append(child); return child; },
+      insertBefore(child, ref) {
+        child.parentNode = this;
+        const idx = this.children.indexOf(ref);
+        if (idx === -1) this.children.push(child);
+        else this.children.splice(idx, 0, child);
+        return child;
+      },
+      replaceChildren(...items) {
+        this.children = [];
+        this._text = '';
+        this.append(...items);
+      },
+      remove() {
+        if (!this.parentNode) return;
+        const idx = this.parentNode.children.indexOf(this);
+        if (idx !== -1) this.parentNode.children.splice(idx, 1);
+        this.parentNode = null;
+      },
+      contains(target) {
+        let cur = target;
+        while (cur) {
+          if (cur === this) return true;
+          cur = cur.parentNode;
+        }
+        return false;
+      },
+      setAttribute(k, v) { this[k] = v; },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) {
+        listeners.get(type)?.delete(fn);
+      },
+      dispatchEvent(evt) {
+        const event = { target: this, preventDefault() {}, stopPropagation() {}, ...evt };
+        for (const fn of [...(listeners.get(event.type) ?? [])]) fn(event);
+      },
+    };
+    return node;
+  };
+  const doc = {
+    activeElement: null,
+    createElement(tag) { return makeNode(tag, doc); },
+  };
+  doc.body = makeNode('body', doc);
+  return { doc, root: makeNode('div', doc) };
+};
+
+test('Task 8: zero-drop panel rendering, 2000ms pointer guard, plain-language red line & Folium 2.0 client entry', async () => {
+  // 1) computeRenderSignature deterministic equality & mutation sensitivity
+  const baseState = {
+    current: {
+      key: 'netease:1',
+      song: { title: '晴天', artist: '周杰伦' },
+      phase: 'anti-repeat',
+      message: '',
+      locked: false,
+      audioBadge: 'calibrated',
+      decision: { mode: 'machi', intensity: 'normal', reason: '街景贴合校园回忆', confidence: 0.88 },
+      brief: { summary: '晴朗校园', mood: ['怀旧'], tags: ['流行', '怀旧'], confidence: 0.85 },
+      ranked: [{ id: 'machi', score: 0.95, why: { fit: ['流行'], avoid: [] } }, { id: 'partita', score: 0.91, why: { fit: ['怀旧'], avoid: [] } }],
+      usage: { calls: 0, input: 0, output: 0, cached: 0, cost: 0 },
+    },
+    next: null,
+    totals: { calls: 2, input: 1000, output: 120, cached: 400, cost: 0 },
+    describingMods: false,
+    beat: 'on',
+    intensity: 'normal',
+    intensitySupported: true,
+    casting: { strategy: 'balanced', prefs: {} },
+    modes: [
+      { id: 'machi', label: '町景', kind: 'builtin', source: 'builtin', baseSource: 'builtin', status: 'normal', note: '' },
+      { id: 'mod:huajian:stage', label: '花笺', kind: 'mod', source: 'curated', baseSource: 'curated', status: 'fav', note: '' },
+      { id: 'mod:new:one', label: '未知新模组', kind: 'mod', source: 'unknown', baseSource: 'unknown', status: 'normal', note: '' },
+    ],
+  };
+  const sig1 = computeRenderSignature(baseState);
+  const sig2 = computeRenderSignature(structuredClone(baseState));
+  assert.equal(sig1, sig2);
+  const mutatedState = structuredClone(baseState);
+  mutatedState.current.locked = true;
+  assert.notEqual(sig1, computeRenderSignature(mutatedState));
+
+  // 2) Pointer-hold deferred rendering + pointerup flush + >2000ms auto-unlock (Review Focus #4)
+  const { root } = createMiniDom();
+  let liveState = structuredClone(baseState);
+  const renderSubs = new Set();
+  let everyCalled = false;
+  const fakeDirector = {
+    getState: () => liveState,
+    onRender: (fn) => { renderSubs.add(fn); return () => renderSubs.delete(fn); },
+    getTaste: () => ({ items: [], summary: '' }),
+    decideNow: async () => 'ok',
+    restoreSnapshot: async () => 'ok',
+    restore: async () => 'ok',
+    testConnection: async () => ({}),
+    toggleLockCurrent: async () => 'ok',
+    feedback: async () => 'ok',
+    chooseMode: async () => 'ok',
+    setCastingStrategy: async () => 'ok',
+    setCastingPref: async () => 'ok',
+    redescribeMods: async () => 'ok',
+    importLegacyData: async () => 'ok',
+    clearTaste: async () => 'ok',
+  };
+  const fakeCtx = {
+    locale: 'zh-CN',
+    every: () => { everyCalled = true; return () => {}; },
+    onDispose: () => {},
+  };
+  const unmountPanel = mountPanel(root, fakeCtx, {
+    director: fakeDirector,
+    settings: () => ({ provider: 'openai', baseUrl: '', model: 'gpt-4o-mini', learnTaste: true, beatFx: true, priceIn: 0, priceOut: 0, currency: '¥', devTools: false }),
+  });
+  assert.equal(everyCalled, false, 'ctx.every(1000) polling must be completely removed');
+  assert.match(root.textContent, /晴天 - 周杰伦/);
+  assert.match(root.textContent, /防撞车，临时换了个同风格/);
+  assert.match(root.textContent, /已听过校准/);
+  assert.match(root.textContent, /宁静|正常|狂热/);
+  assert.match(root.textContent, /📌 锁定这首歌/);
+
+  const panelRoot = root.children.find((c) => c.className === 'ad') ?? root;
+
+  // Hold pointer down -> update song within 500ms -> DOM must NOT rebuild yet
+  panelRoot.dispatchEvent({ type: 'pointerdown' });
+  liveState = structuredClone(liveState);
+  liveState.current.song.title = '按下期间的新歌';
+  renderSubs.forEach((fn) => fn());
+  assert.doesNotMatch(root.textContent, /按下期间的新歌/, 'DOM must not rebuild while pointer is held');
+
+  // Release pointerup -> flushes immediately!
+  panelRoot.dispatchEvent({ type: 'pointerup' });
+  assert.match(root.textContent, /按下期间的新歌/, 'DOM flushes immediately on pointerup');
+
+  // Now simulate host swallowing pointerup for > 2000ms -> must auto-unlock and render!
+  panelRoot.dispatchEvent({ type: 'pointerdown' });
+  liveState = structuredClone(liveState);
+  liveState.current.song.title = '超时自动解锁后的歌';
+  renderSubs.forEach((fn) => fn());
+  assert.doesNotMatch(root.textContent, /超时自动解锁后的歌/, 'still held before 2000ms');
+  await new Promise((r) => setTimeout(r, 2100));
+  assert.match(root.textContent, /超时自动解锁后的歌/, 'must auto-release pointer hold after 2000ms');
+
+  // 3) Plain-language red line check on panel.mjs source AND rendered text
+  const panelSource = fs.readFileSync(new URL('../src/panel.mjs', import.meta.url), 'utf8');
+  for (const forbidden of ['软锁', '硬锁', 'altMode', 'recentModes', '分位', '冷却权重']) {
+    assert.equal(panelSource.includes(forbidden), false, `panel.mjs source must not contain jargon: ${forbidden}`);
+    assert.equal(root.textContent.includes(forbidden), false, `rendered panel must not contain jargon: ${forbidden}`);
+  }
+  unmountPanel();
+
+  // 4) client.mjs activates cleanly on Folium { major: 2, minor: 0 }, registering settings, panel & stageLayers
+  const regCalls = {};
+  const clientFolium = {
+    modId: 'lyric-ai-director-plus',
+    host: { folium: { major: 2, minor: 0 } },
+    log: { info() {}, warn() {}, error() {} },
+    ui: { toast() { throw new Error('must not toast version error on Folium 2.0'); }, openPlayerPanel() {} },
+    visualizer: {
+      listModes: () => [{ id: 'classic', label: '流光', kind: 'builtin', tuning: {}, beatEffects: [] }],
+      getMode: () => 'classic',
+      setMode: () => ({ ok: true, mode: 'classic' }),
+      getTuning: () => ({}),
+      setTuning: () => ({ ok: true, tuning: {}, ignored: [] }),
+      getBeatEffects: () => ({ smartBeat: 'off', effects: [] }),
+      setBeatEffects: () => ({ ok: true, state: { smartBeat: 'off', effects: [] }, ignored: [] }),
+      getAnimationIntensity: () => 'normal',
+      setAnimationIntensity: () => ({ ok: true, intensity: 'normal' }),
+    },
+    events: { on: () => () => {} },
+    playback: { getState: () => ({ song: null, position: 0, duration: 0, state: 'stopped' }), getLoopMode: () => 'off', getQueue: () => ({ items: [], length: 0, currentIndex: -1, kind: 'queue', version: 'v' }) },
+    lyrics: { getLines: () => [], isPureMusicText: () => false },
+    storage: { get: async () => undefined, set: async () => {}, delete: async () => {} },
+    secrets: { get: async () => '', subscribe: () => () => {} },
+    net: { fetch: async () => ({ ok: false, status: 500, text: () => '', json: () => ({}) }) },
+    registries: new Proxy({}, {
+      get: (_, name) => ({
+        register: (def) => {
+          regCalls[name] = regCalls[name] ?? [];
+          regCalls[name].push(def);
+          if (name === 'settingsSections') {
+            const defaults = Object.fromEntries(def.settings.filter((s) => s.type !== 'secret').map((s) => [s.key, s.defaultValue]));
+            return { id: def.id, unregister() {}, settings: { get: () => defaults, set() {}, onChange: () => () => {} } };
+          }
+          return { id: def.id, unregister() {} };
+        },
+      }),
+    }),
+  };
+  const clientDispose = await activateClient(clientFolium);
+  assert.equal(typeof clientDispose, 'function');
+  assert.equal(regCalls.settingsSections?.length, 1);
+  assert.equal(regCalls.playerPanelTabs?.length, 1);
+  assert.equal(regCalls.stageLayers?.length, 1);
+  clientDispose();
 });
 
 test('provider presets and URL building', () => {

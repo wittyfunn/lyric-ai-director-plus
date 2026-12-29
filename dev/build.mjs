@@ -1,17 +1,13 @@
-// Merges src/*.mjs into one lyric-ai-director-plus/client.mjs.
+// Merges src/*.mjs into one unminified, human-readable lyric-ai-director-plus/client.mjs.
 //
-// Why: Folia imports the entry as `client.mjs?v=<fingerprint>`, but a sibling
-// imported as `./director.mjs` carries no version, so after a reload the page
-// keeps the old copy of every sibling from its module cache and old and new code
-// get mixed ("director.onSetupChanged is not a function"). One file means every
-// reload loads all of the new code.
-//
-// Each module is wrapped in its own function scope; `import { a } from './x.mjs'`
-// becomes `const { a } = __x;` and `export const a` becomes a returned binding.
-// Only the forms this codebase uses are supported, and anything else fails loudly.
+// Why: Folia imports the entry as `client.mjs?v=<fingerprint>`, whereas sibling ES
+// modules carry no cache-busting query and would go stale across reloads.
+// Each module is wrapped in its own IIFE scope in dependency order (`mode-catalog`,
+// `audio-probe`, `import`, `director`, `panel`, etc.); dev-only evaluation code is
+// replaced by a null stub in release builds.
 //
 // Run: node dev/build.mjs         release: dev-only modules become stubs
-//      node dev/build.mjs --dev   with the evaluation tools, for our own runs
+//      node dev/build.mjs --dev   with the 42-song evaluation tools
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -23,21 +19,27 @@ const outFile = path.join(root, 'lyric-ai-director-plus', 'client.mjs');
 const manifest = JSON.parse(fs.readFileSync(path.join(root, 'lyric-ai-director-plus', 'mod.json'), 'utf8'));
 
 const DEV = process.argv.includes('--dev');
-// What a dev-only module becomes in the release (its own imports go with it).
 const RELEASE_STUBS = { evaluate: 'export const createEvaluator = null;' };
 
-const IMPORT = /^import\s*\{([^}]+)\}\s*from\s*'\.\/([\w-]+)\.mjs';\s*$/;
+const IMPORT_SINGLE = /^import\s*\{([^}]+)\}\s*from\s*'\.\/([\w-]+)\.mjs';\s*$/;
+const IMPORT_MULTILINE = /^import\s*\{([\s\S]*?)\}\s*from\s*'\.\/([\w-]+)\.mjs';/gm;
 const varOf = (name) => `__${name.replace(/-/g, '_')}`;
 
+const normalizeMultilineImports = (raw) => raw.replace(IMPORT_MULTILINE, (_all, specifiers, target) => {
+  const flat = specifiers.replace(/\s+/g, ' ').trim();
+  return `import { ${flat} } from './${target}.mjs';`;
+});
+
 const parse = (name) => {
-  const source = !DEV && RELEASE_STUBS[name] !== undefined
+  const rawSource = !DEV && RELEASE_STUBS[name] !== undefined
     ? RELEASE_STUBS[name]
     : fs.readFileSync(path.join(srcDir, `${name}.mjs`), 'utf8').replace(/\r\n/g, '\n');
+  const source = normalizeMultilineImports(rawSource);
   const deps = [];
   const exports = [];
   const lines = source.split('\n').map((line) => {
     if (line.startsWith('/// <reference')) return null;
-    const imported = IMPORT.exec(line);
+    const imported = IMPORT_SINGLE.exec(line);
     if (imported) {
       deps.push(imported[2]);
       return `const {${imported[1]}} = ${varOf(imported[2])};`;
@@ -56,7 +58,7 @@ const parse = (name) => {
   return { name, deps, exports, body: lines.join('\n').trim() };
 };
 
-// Depth-first from the entry, so every module comes after what it imports.
+// Depth-first from `client` so every module appears after its dependencies.
 const order = [];
 const seen = new Set();
 const visit = (name, trail = []) => {
@@ -69,7 +71,7 @@ const visit = (name, trail = []) => {
 };
 visit('client');
 
-const devOnly = new Set(DEV ? [] : ['eval-set']); // reachable only through a stubbed module
+const devOnly = new Set(DEV ? [] : ['eval-set']);
 const unused = fs.readdirSync(srcDir).filter((file) => file.endsWith('.mjs') && !seen.has(file.slice(0, -4)) && !devOnly.has(file.slice(0, -4)));
 if (unused.length > 0) console.warn(`not reachable from client.mjs (left out): ${unused.join(', ')}`);
 
@@ -80,7 +82,7 @@ const parts = [
 ];
 for (const mod of order) {
   if (mod.name === 'client') {
-    parts.push(`// ---- src/client.mjs (entry)`, mod.body, '');
+    parts.push('// ---- src/client.mjs (entry)', mod.body, '');
   } else {
     parts.push(
       `// ---- src/${mod.name}.mjs`,
