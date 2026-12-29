@@ -1,19 +1,11 @@
-// Mode profiles: what each builtin mode looks like, on the same five axes the
-// song brief scores, plus the tags it suits or clashes with and what its most
-// useful knobs do. `host` is Folia's own one-line description from its mode
-// picker (read in Folia 0.7.22); axes, tags and knob notes are first-draft
-// judgements to be tuned against the M2 evaluation set.
-//
-// Axes, each 0..1:
-//   motion   how much moves (camera, glyphs, transitions)
-//   density  how much text and decoration is on screen at once
-//   warmth   cold/technical (0) to warm/organic (1)
-//   space    flat poster (0) to deep 3D space (1)
-//   story    how strongly it reads as a narrative sequence of lines
+// Builtin mode profiles: all 20 official Folia 0.8.x builtin modes, scored on
+// the five visual axes (`motion`, `density`, `warmth`, `space`, `story`), energy
+// range, explicit dual-axis guardrail tags (`pace` & `valence`), genre/mood/theme
+// fit & avoid tags, concrete imagery keywords, and key tuning hints.
 
-export const PROFILE_VERSION = 3;
+export const PROFILE_VERSION = 4;
 
-/** The tag vocabulary the brief picks from; the ranker matches on these. */
+/** Controlled tag vocabulary shared by Step 1 briefs, mode profiles, and ranker. */
 export const TAGS = [
   // genre
   '流行', '抒情', '民谣', '摇滚', '说唱', '电子', 'R&B', '爵士', '古风', '动漫', '管弦', '纯音乐',
@@ -29,6 +21,8 @@ export const PROFILES = {
     host: '单行大字居中，逐字旋转点亮，整行随呼吸轻浮',
     axes: { motion: 0.4, density: 0.2, warmth: 0.55, space: 0.25, story: 0.4 },
     energy: [0.25, 0.75],
+    pace: 'medium',
+    valence: 'neutral',
     fit: ['流行', '抒情', '温柔', '治愈', '青春'],
     avoid: ['说唱', '壮阔'],
     knobs: {
@@ -41,6 +35,8 @@ export const PROFILES = {
     host: '整句拆成单字散落画面，像脑海里浮起的碎片',
     axes: { motion: 0.6, density: 0.55, warmth: 0.5, space: 0.6, story: 0.3 },
     energy: [0.35, 0.9],
+    pace: 'medium',
+    valence: 'melancholic',
     fit: ['梦幻', '孤独', '电子', '独白', '伤感'],
     avoid: ['叙事', '对唱'],
     knobs: {
@@ -54,6 +50,8 @@ export const PROFILES = {
     host: '歌词沿引导线逐块错落下行，像一级级云中阶梯',
     axes: { motion: 0.4, density: 0.5, warmth: 0.5, space: 0.45, story: 0.75 },
     energy: [0.2, 0.65],
+    pace: 'medium',
+    valence: 'neutral',
     fit: ['民谣', '叙事', '温柔', '怀旧', '释然'],
     avoid: ['说唱', '愤怒', '电子'],
     knobs: {
@@ -67,6 +65,8 @@ export const PROFILES = {
     host: '满屏歌词层层堆叠，镜头追着当前句推移，虚实之间浮沉',
     axes: { motion: 0.5, density: 0.85, warmth: 0.6, space: 0.6, story: 0.65 },
     energy: [0.3, 0.8],
+    pace: 'medium',
+    valence: 'neutral',
     fit: ['说唱', '怀旧', '伤感', '城市', '夜晚', '独白'],
     avoid: ['纯音乐', '俏皮'],
     knobs: {
@@ -81,6 +81,8 @@ export const PROFILES = {
     host: '长句自动断行，随机斜体强调，像有人凑近低声说话',
     axes: { motion: 0.45, density: 0.4, warmth: 0.65, space: 0.3, story: 0.7 },
     energy: [0.2, 0.8],
+    pace: 'medium',
+    valence: 'melancholic',
     fit: ['独白', 'R&B', '说唱', '孤独', '伤感', '夜晚'],
     avoid: ['壮阔', '管弦', '庆祝'],
     knobs: {
@@ -94,6 +96,8 @@ export const PROFILES = {
     host: '歌词沿倾斜圆环轨道循环推进，大小对比拉开纵深',
     axes: { motion: 0.55, density: 0.45, warmth: 0.6, space: 0.75, story: 0.3 },
     energy: [0.3, 0.75],
+    pace: 'medium',
+    valence: 'neutral',
     fit: ['浪漫', '梦幻', '电子', '时间'],
     avoid: ['说唱', '愤怒'],
     knobs: {
@@ -107,6 +111,8 @@ export const PROFILES = {
     host: '海报式版面：左侧歌词轨、右侧肖像、底部频谱',
     axes: { motion: 0.2, density: 0.5, warmth: 0.6, space: 0.15, story: 0.5 },
     energy: [0.15, 0.6],
+    pace: 'static',
+    valence: 'neutral',
     fit: ['爵士', '民谣', '怀旧', '温柔', '抒情'],
     avoid: ['电子', '激昂', '科幻'],
     keywords: ['爵士', '酒', '咖啡', '老唱片', '旧照片', '画', '月亮'],
@@ -121,6 +127,8 @@ export const PROFILES = {
     host: '封面嵌进钟表盘，歌词沿弧线随摆锤一格格推过',
     axes: { motion: 0.35, density: 0.35, warmth: 0.45, space: 0.4, story: 0.55 },
     energy: [0.25, 0.65],
+    pace: 'medium',
+    valence: 'neutral',
     fit: ['时间', '怀旧', '离别', '释然'],
     avoid: ['俏皮', '愤怒'],
     keywords: ['时钟', '钟表', '十年', '时光', '倒数', '等待', '岁月'],
@@ -135,6 +143,8 @@ export const PROFILES = {
     host: '歌词化成聊天气泡左右往返，配头像与表情，像一场对唱',
     axes: { motion: 0.4, density: 0.55, warmth: 0.8, space: 0.15, story: 0.65 },
     energy: [0.3, 0.8],
+    pace: 'medium',
+    valence: 'upbeat',
     fit: ['对唱', '俏皮', '浪漫'],
     avoid: ['壮阔', '暗黑', '伤感', '管弦', '纯音乐'],
     keywords: ['对话', '聊天', '你问我答', '两人', '求婚'],
@@ -148,6 +158,8 @@ export const PROFILES = {
     host: '点阵化的文字在 3D 空间里穿行，镜头跟着歌词运镜',
     axes: { motion: 0.75, density: 0.5, warmth: 0.3, space: 0.95, story: 0.4 },
     energy: [0.4, 0.95],
+    pace: 'dynamic',
+    valence: 'neutral',
     fit: ['电子', '科幻', '梦幻', '壮阔'],
     avoid: ['民谣', '爵士', '古风'],
     keywords: ['宇宙', '星空', '星河', '光年', '太空', '行星', '未来', '数字', '赛博', '机械'],
@@ -163,6 +175,8 @@ export const PROFILES = {
     host: '短线、边框与镂空巨字轮番铺开，歌词像被排进一页页翻动的诗稿',
     axes: { motion: 0.8, density: 0.7, warmth: 0.5, space: 0.6, story: 0.75 },
     energy: [0.45, 1],
+    pace: 'dynamic',
+    valence: 'neutral',
     fit: ['摇滚', '动漫', '激昂'],
     avoid: ['纯音乐', '治愈'],
     knobs: {
@@ -177,6 +191,8 @@ export const PROFILES = {
     host: '成片的色块与细密网点缓缓重组，歌词压过颜色时翻出反色',
     axes: { motion: 0.6, density: 0.65, warmth: 0.75, space: 0.3, story: 0.45 },
     energy: [0.35, 0.9],
+    pace: 'medium',
+    valence: 'upbeat',
     fit: ['流行', '俏皮', '城市', '夜晚', '青春'],
     avoid: ['暗黑', '孤独', '管弦'],
     knobs: {
@@ -194,6 +210,8 @@ export const PROFILES = {
     host: '体积光穿过烟雾与浮尘，歌词像被光一点点照亮的刻字',
     axes: { motion: 0.45, density: 0.4, warmth: 0.55, space: 0.8, story: 0.5 },
     energy: [0.3, 0.9],
+    pace: 'medium',
+    valence: 'neutral',
     fit: ['壮阔', '管弦', '抒情', '释然', '治愈', '古风'],
     avoid: ['俏皮', '说唱'],
     keywords: ['光束', '微光', '烟雨', '雾', '尘埃', '神', '信仰', '黎明', '曙光', '天空'],
@@ -209,20 +227,101 @@ export const PROFILES = {
     host: '花火烟花歌词 PV 可视化',
     axes: { motion: 0.7, density: 0.5, warmth: 0.8, space: 0.7, story: 0.4 },
     energy: [0.4, 0.95],
+    pace: 'dynamic',
+    valence: 'upbeat',
     fit: ['夏天', '庆祝'],
     avoid: ['暗黑', '愤怒', '孤独'],
     keywords: ['烟花', '烟火', '花火', '夏夜', '夏祭', '祭典', '流星'],
     knobs: {},
+  },
+  machi: {
+    name: '町景',
+    host: '微缩立体街景与移轴镜头推拉对焦，霓虹灯牌与雨夜街道交错',
+    axes: { motion: 0.55, density: 0.6, warmth: 0.65, space: 0.85, story: 0.7 },
+    energy: [0.25, 0.85],
+    pace: 'medium',
+    valence: 'neutral',
+    fit: ['城市', '夜晚', '流行', '怀旧', '动漫', 'R&B'],
+    avoid: ['古风', '管弦'],
+    keywords: ['街口', '路灯', '霓虹', '便利店', '电车', '晚风', '东京', '巷子'],
+    knobs: {
+      cameraIntensity: '移轴镜头推拉对焦的力度',
+      depthOfField: '微缩模型景深虚化强度',
+      themeColorMix: '街景灯光吸收专辑主题色的比例',
+    },
+  },
+  nebbia: {
+    name: '雾笺',
+    host: '在起雾的车窗玻璃上手写歌词，雨滴滑落、白雾慢慢吞没旧字迹',
+    axes: { motion: 0.22, density: 0.3, warmth: 0.55, space: 0.35, story: 0.8 },
+    energy: [0.1, 0.55],
+    pace: 'static',
+    valence: 'melancholic',
+    fit: ['伤感', '离别', '抒情', '孤独', '夜晚', '民谣'],
+    avoid: ['激昂', '庆祝', '俏皮', '说唱', '电子'],
+    keywords: ['车窗', '雨滴', '起雾', '末班车', '玻璃', '雨水', '告别'],
+    knobs: {
+      fogDensity: '车窗雾气浓度；越浓字迹消隐越深',
+      rainAmount: '车窗外雨滴滑落密度',
+      themeColorMix: '窗外夜色融入主题色的比例',
+    },
+  },
+  metaphor: {
+    name: '隐喻',
+    host: '液态融球、粗粝半调网点与胶片颗粒随重拍硬切，先锋实验视觉',
+    axes: { motion: 0.85, density: 0.72, warmth: 0.25, space: 0.55, story: 0.35 },
+    energy: [0.5, 1],
+    pace: 'dynamic',
+    valence: 'neutral',
+    fit: ['摇滚', '说唱', '电子', '暗黑', '愤怒', '激昂'],
+    avoid: ['温柔', '治愈', '民谣', '古风'],
+    keywords: ['撕裂', '迷幻', '荒诞', '霓虹', '失控', '反叛', '噪音'],
+    knobs: {
+      halftone: '半调网点粗糙感',
+      grain: '实验影像颗粒强度',
+      themeColorMix: '主题色混入比例',
+    },
+  },
+  tune: {
+    name: '调谐',
+    host: '上方轻快飘过歌词，下方地平线小角色随音乐走动与场景互动',
+    axes: { motion: 0.5, density: 0.45, warmth: 0.82, space: 0.35, story: 0.65 },
+    energy: [0.3, 0.82],
+    pace: 'medium',
+    valence: 'upbeat',
+    fit: ['俏皮', '治愈', '夏天', '青春', '流行', '动漫'],
+    avoid: ['暗黑', '愤怒', '伤感', '离别', '壮阔'],
+    keywords: ['散步', '晴天', '微风', '假日', '旅途', '单车', '阳光'],
+    knobs: {
+      themeColorMix: '天空与地平线吸收主题色的比例',
+    },
+  },
+  miro: {
+    name: '米偌',
+    host: '温润手写体落在肌理纸面，字迹泛起涟漪波纹，支持静谧雪夜氛围',
+    axes: { motion: 0.2, density: 0.28, warmth: 0.7, space: 0.2, story: 0.78 },
+    energy: [0.08, 0.55],
+    pace: 'static',
+    valence: 'melancholic',
+    fit: ['抒情', '温柔', '独白', '怀旧', '伤感', '治愈', '纯音乐'],
+    avoid: ['说唱', '电子', '激昂', '愤怒'],
+    keywords: ['信纸', '手写', '初雪', '雪夜', '日记', '纸页', '冬夜'],
+    knobs: {
+      snowNight: '开启雪夜飘雪氛围；冬日、思念或安静独白时打开',
+      rippleIntensity: '纸面波纹晕开的幅度',
+      themeColorMix: '纸墨色调混入主题色的比例',
+    },
   },
   still: {
     name: '静止',
     host: '歌词静止在画面中央，不做动画也不渲染背景，最省资源',
     axes: { motion: 0, density: 0.1, warmth: 0.5, space: 0.05, story: 0.2 },
     energy: [0, 0.2],
+    pace: 'static',
+    valence: 'neutral',
     fit: [],
     avoid: [],
     knobs: {},
-    // Never picked on fit alone: it is the "no animation" choice.
     penalty: 0.25,
   },
 };

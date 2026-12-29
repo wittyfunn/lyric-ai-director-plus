@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import { isHostSupported, createHostAdapter } from '../src/host-adapter.mjs';
 import { MAX_SONGS, MAX_MODE_PROFILES, MAX_RECENT_MODES, createStore } from '../src/store.mjs';
 import { MODE_PARAMS, buildDynamicSchema, sanitizeParams, paramSpecLine, sanitizeEffects, effectSpecLines, BEAT_EFFECTS } from '../src/params.mjs';
-import { PROFILES, TAGS } from '../src/profiles.mjs';
+import { PROFILES, PROFILE_VERSION, TAGS } from '../src/profiles.mjs';
+import { MOD_MODE_PROFILES, createModeCatalog } from '../src/mode-catalog.mjs';
 import { buildSongContext, cleanLines, markChorus, songKeyOf } from '../src/song-context.mjs';
 import { rankModes } from '../src/ranker.mjs';
 import { BRIEF_SYSTEM, buildBriefUser, DECIDE_SYSTEM, buildDecideUser, TUNE_SYSTEM, buildTuneUser } from '../src/prompts.mjs';
@@ -20,13 +21,129 @@ const test = (name, fn) => {
   pending.push(run);
 };
 
-test('every profile knob is a whitelisted param, every tag is in the vocabulary', () => {
+const V1_BUILTIN_MODES = ['classic', 'cadenza', 'partita', 'fume', 'tilt', 'claddagh', 'monet', 'pendolo', 'cappella', 'diorama', 'sonnet', 'tempera', 'lumiere', 'hanabi', 'still'];
+
+test('every profile knob is a whitelisted param, every tag is in the vocabulary, all 20 builtin modes have pace/valence', () => {
+  assert.equal(PROFILE_VERSION, 4);
   for (const [mode, profile] of Object.entries(PROFILES)) {
     assert.ok(MODE_PARAMS[mode], `${mode} missing from MODE_PARAMS`);
-    for (const key of Object.keys(profile.knobs)) assert.ok(MODE_PARAMS[mode].params[key], `${mode}.${key} not whitelisted`);
+    for (const key of Object.keys(profile.knobs ?? {})) assert.ok(MODE_PARAMS[mode].params[key], `${mode}.${key} not whitelisted`);
     for (const tag of [...profile.fit, ...profile.avoid]) assert.ok(TAGS.includes(tag), `${mode}: tag ${tag} not in TAGS`);
+    assert.ok(['static', 'medium', 'dynamic'].includes(profile.pace), `${mode}: invalid pace ${profile.pace}`);
+    assert.ok(['melancholic', 'neutral', 'upbeat'].includes(profile.valence), `${mode}: invalid valence ${profile.valence}`);
   }
-  assert.equal(Object.keys(PROFILES).length, 15);
+  for (const required of ['machi', 'nebbia', 'metaphor', 'tune', 'miro']) {
+    assert.ok(PROFILES[required], `missing new builtin mode ${required}`);
+  }
+  assert.equal(Object.keys(PROFILES).length, 20);
+});
+
+test('Task 3: 4-layer third-party mode catalog priority and AI describe normalization', async () => {
+  assert.ok(Object.keys(MOD_MODE_PROFILES).length >= 15, 'at least 15 curated community mods');
+  assert.ok(MOD_MODE_PROFILES['mod:huajian:stage'], 'curated huajian profile exists');
+
+  const backing = new Map();
+  const store = createStore({
+    get: async (k) => (backing.has(k) ? JSON.parse(backing.get(k)) : undefined),
+    set: async (k, v) => { backing.set(k, JSON.stringify(v)); },
+    delete: async (k) => { backing.delete(k); },
+  });
+  await store.saveModeProfiles({
+    'mod:cyber-grid:main': {
+      label: '赛博网格 v1',
+      host: '霓虹网格穿梭',
+      axes: { motion: 0.85, density: 0.6, warmth: 0.2, space: 0.9, story: 0.3 },
+      energy: [0.5, 1],
+      pace: 'dynamic',
+      valence: 'neutral',
+      fit: ['电子', '科幻'],
+      avoid: ['民谣'],
+      keywords: ['霓虹'],
+      at: 1000,
+    },
+  });
+  await store.saveCasting({
+    strategy: 'balanced',
+    prefs: {
+      'mod:huajian:stage': { status: 'fav', note: '偏爱宋词与烟雨慢歌', pace: 'static', valence: 'melancholic' },
+    },
+  });
+
+  const catalog = createModeCatalog(store);
+  await catalog.init();
+  catalog.syncLiveModes([
+    { id: 'machi', label: '町景', kind: 'builtin', tuning: {} },
+    { id: 'mod:huajian:stage', label: '花笺', kind: 'mod', tuning: {} },
+    { id: 'mod:huajian:alt-room', label: '花笺·副舞台', kind: 'mod', tuning: {} },
+    { id: 'mod:cyber-grid:main', label: '赛博网格 v1', kind: 'mod', tuning: {} },
+    { id: 'mod:mystery-box:one', label: '神秘盒子', kind: 'mod', tuning: { glow: { type: 'number', min: 0, max: 1 } } },
+  ]);
+
+  // Builtin
+  const machi = catalog.profileOf('machi');
+  assert.equal(machi.source, 'builtin');
+  assert.equal(machi.pace, 'medium');
+
+  // Layer 1: custom casting room override wins over curated Layer 2
+  const huajianCustom = catalog.profileOf('mod:huajian:stage');
+  assert.equal(huajianCustom.source, 'custom');
+  assert.equal(huajianCustom.pace, 'static');
+  assert.equal(huajianCustom.valence, 'melancholic');
+  assert.match(huajianCustom.host, /偏爱宋词与烟雨慢歌/);
+
+  // Layer 2: modId fallback for another mode under same curated modId
+  const huajianFallback = catalog.profileOf('mod:huajian:alt-room');
+  assert.equal(huajianFallback.source, 'curated');
+
+  // Layer 3: cached AI profile hits when label matches, expires when label changes
+  const cyberHit = catalog.profileOf('mod:cyber-grid:main');
+  assert.equal(cyberHit.source, 'ai');
+  assert.equal(cyberHit.pace, 'dynamic');
+
+  // Layer 4: unknown mod falls back to neutral skeleton with 0.12 penalty
+  const mystery = catalog.profileOf('mod:mystery-box:one');
+  assert.equal(mystery.source, 'unknown');
+  assert.equal(mystery.penalty, 0.12);
+  assert.equal(mystery.pace, 'medium');
+  assert.equal(mystery.valence, 'neutral');
+  assert.deepEqual(catalog.listUnprofiledModes().map((m) => m.id), ['mod:mystery-box:one']);
+
+  // Label change invalidates Layer 3 AI cache -> becomes unprofiled
+  catalog.syncLiveModes([
+    { id: 'mod:cyber-grid:main', label: '赛博网格 v2 重制版', kind: 'mod', tuning: {} },
+    { id: 'mod:mystery-box:one', label: '神秘盒子', kind: 'mod', tuning: { glow: { type: 'number', min: 0, max: 1 } } },
+  ]);
+  assert.equal(catalog.profileOf('mod:cyber-grid:main').source, 'unknown');
+  assert.deepEqual(catalog.listUnprofiledModes().map((m) => m.id).sort(), ['mod:cyber-grid:main', 'mod:mystery-box:one']);
+
+  // Describe prompt & parseDescribeResponse normalization
+  const prompt = catalog.buildDescribePrompt(catalog.listUnprofiledModes());
+  assert.match(prompt.user, /mod:mystery-box:one/);
+  assert.match(prompt.user, /glow/);
+  const parsed = catalog.parseDescribeResponse({
+    profiles: {
+      'mod:mystery-box:one': {
+        host: '漂浮玻璃匣与柔光字卡',
+        axes: { motion: 1.5, density: -0.2, warmth: 0.6, space: 0.7, story: 0.5 },
+        energy: [0.9, 0.2],
+        pace: 'invalid-pace',
+        valence: 'upbeat',
+        fit: ['梦幻', '不存在的野标签'],
+        avoid: ['愤怒'],
+        keywords: ['玻璃', '微光'],
+      },
+      'mod:hallucinated:fake': { host: '不该留下' },
+    },
+  }, catalog.listUnprofiledModes());
+  assert.equal('mod:hallucinated:fake' in parsed, false);
+  const norm = parsed['mod:mystery-box:one'];
+  assert.ok(norm);
+  assert.equal(norm.axes.motion, 1);
+  assert.equal(norm.axes.density, 0);
+  assert.deepEqual(norm.energy, [0.2, 0.9]);
+  assert.equal(norm.pace, 'medium');
+  assert.equal(norm.valence, 'upbeat');
+  assert.deepEqual(norm.fit, ['梦幻']);
 });
 
 test('Task 1: Folium 2.0/2.1 version support and dynamic schema/lazy snapshot', async () => {
@@ -519,7 +636,7 @@ test('evaluation set: valid labels, every animated mode covered', async () => {
       covered.add(mode);
     }
   }
-  const missing = Object.keys(PROFILES).filter((mode) => mode !== 'still' && !covered.has(mode));
+  const missing = V1_BUILTIN_MODES.filter((mode) => mode !== 'still' && !covered.has(mode));
   assert.deepEqual(missing, []);
 });
 
