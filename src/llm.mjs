@@ -1,23 +1,32 @@
-// OpenAI-compatible chat calls through `folium.net.fetch` (host-side, no CORS,
-// timeout at most 60 s), written to work with whatever endpoint a community user
-// brings: OpenAI, Chinese providers, OpenRouter, local Ollama / LM Studio.
-//
-// Providers disagree on optional fields (JSON mode, how to switch reasoning off,
-// max_tokens vs max_completion_tokens, whether temperature is allowed). The
-// request starts with all of them and, when the provider rejects one, drops or
-// swaps the field its error names and retries. What worked is handed back as a
-// `compat` record so the next call for the same endpoint and model starts right.
+// OpenAI-compatible chat calls through `folium.net.fetch` (host-side, no CORS),
+// supporting adaptive optional-field negotiation (`reasoning_effort: 'none'` ->
+// `'low'` -> dropped, `max_tokens` -> `max_completion_tokens`, etc.) and
+// instant cancellation via `AbortSignal`.
 
 import { endpointUrl } from './providers.mjs';
 
 const TIMEOUT_MS = 45000;
 const MAX_TOKENS = 1200;
-const MAX_ATTEMPTS = 6;
+const MAX_ATTEMPTS = 7;
 const OPTIONAL_FIELDS = ['response_format', 'thinking', 'enable_thinking', 'reasoning_effort', 'temperature'];
+
+const abortError = () => Object.assign(new Error('请求已取消'), { name: 'AbortError', aborted: true });
+
+const raceWithSignal = (promise, signal) => {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(abortError());
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(abortError());
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (val) => { signal.removeEventListener('abort', onAbort); resolve(val); },
+      (err) => { signal.removeEventListener('abort', onAbort); reject(err); },
+    );
+  });
+};
 
 const extractJson = (raw) => {
   let text = String(raw ?? '').trim();
-  // Some local models wrap their answer in a <think> block even when asked not to.
   text = text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
   if (text.startsWith('```')) text = text.replace(/^```[a-zA-Z]*\s*/, '').replace(/\s*```$/, '').trim();
   if (!text.startsWith('{')) {
@@ -35,7 +44,6 @@ const contentOf = (message) => {
   return '';
 };
 
-/** Token counts, cache hits and reasoning tokens under the field names in use. */
 export const usageOf = (usage) => ({
   input: Number(usage?.prompt_tokens) || 0,
   output: Number(usage?.completion_tokens) || 0,
@@ -48,7 +56,6 @@ const redact = (text, apiKey) => String(text)
   .replace(/(Bearer\s+)[A-Za-z0-9._~+/-]{8,}/gi, '$1[已隐藏]')
   .replace(/("?(?:api[_-]?key|authorization|token)"?\s*[:=]\s*"?)[^"\s,}]{8,}/gi, '$1[已隐藏]');
 
-/* What a status means to someone who just pasted a key in. */
 const explainStatus = (status) => ({
   401: '密钥无效或已过期',
   402: '账户余额不足',
@@ -62,27 +69,38 @@ const headersFor = (apiKey) => ({
   ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
 });
 
-/** The request body for this attempt, from the compat record. */
-const bodyFor = ({ model, temperature, thinkingFields, system, user }, compat) => {
+const bodyFor = ({ model, temperature, thinkingFields, messages, system, user }, compat) => {
+  const msgList = Array.isArray(messages) && messages.length > 0
+    ? messages
+    : [{ role: 'system', content: system }, { role: 'user', content: user }];
   const body = {
     model,
-    messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
+    messages: msgList,
     temperature,
     stream: false,
     response_format: { type: 'json_object' },
     ...thinkingFields,
   };
+  if (compat.reasoningEffort && 'reasoning_effort' in body) {
+    body.reasoning_effort = compat.reasoningEffort;
+  }
   body[compat.maxTokensField ?? 'max_tokens'] = MAX_TOKENS;
   for (const field of compat.drop ?? []) delete body[field];
   return body;
 };
 
-/* Reads a 400/422 body for the field it complains about and returns the next
- * compat record, or null when there is nothing left to try. */
 const nextCompat = (compat, body, errorText) => {
   const text = errorText.toLowerCase();
   if ((compat.maxTokensField ?? 'max_tokens') === 'max_tokens' && text.includes('max_tokens')) {
     return { ...compat, maxTokensField: 'max_completion_tokens' };
+  }
+  if (
+    body.reasoning_effort === 'none'
+    && !compat.reasoningEffort
+    && (text.includes('none') || text.includes('invalid value') || text.includes('supported values'))
+    && !text.includes('unrecognized request argument')
+  ) {
+    return { ...compat, reasoningEffort: 'low' };
   }
   const named = OPTIONAL_FIELDS.find((field) => field in body && text.includes(field));
   const field = named ?? OPTIONAL_FIELDS.find((name) => name in body);
@@ -90,22 +108,41 @@ const nextCompat = (compat, body, errorText) => {
   return { ...compat, drop: [...new Set([...(compat.drop ?? []), field])] };
 };
 
-/**
- * @returns {Promise<{ json, usage, ms, thought: boolean, compat }>}
- *   `thought` is true when the model spent tokens reasoning anyway.
- */
-export const chatJson = async ({ fetch, baseUrl, apiKey, model, temperature, thinkingFields = {}, system, user, compat: start = {} }) => {
+export const chatJson = async ({
+  fetch,
+  baseUrl,
+  apiKey,
+  model,
+  temperature,
+  thinkingFields = {},
+  messages = null,
+  system = '',
+  user = '',
+  compat: start = {},
+  signal = null,
+}) => {
+  if (signal?.aborted) throw abortError();
   const url = endpointUrl(baseUrl, 'chat/completions');
   if (!url) throw new Error('还没有选择服务商或填写接口地址');
   if (!model) throw new Error('还没有填写模型名');
   let compat = { drop: [], ...start };
   const started = performance.now();
+
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
-    const body = bodyFor({ model, temperature, thinkingFields, system, user }, compat);
+    if (signal?.aborted) throw abortError();
+    const body = bodyFor({ model, temperature, thinkingFields, messages, system, user }, compat);
     let response;
     try {
-      response = await fetch(url, { method: 'POST', headers: headersFor(apiKey), body: JSON.stringify(body), timeoutMs: TIMEOUT_MS });
+      const reqInit = {
+        method: 'POST',
+        headers: headersFor(apiKey),
+        body: JSON.stringify(body),
+        timeoutMs: TIMEOUT_MS,
+        ...(signal ? { signal } : {}),
+      };
+      response = await raceWithSignal(fetch(url, reqInit), signal);
     } catch (error) {
+      if (error?.name === 'AbortError' || error?.aborted || signal?.aborted) throw abortError();
       throw new Error(`连不上接口：${redact(error?.message ?? error, apiKey)}`);
     }
     if (response.ok) {
@@ -150,7 +187,6 @@ export const chatJson = async ({ fetch, baseUrl, apiKey, model, temperature, thi
   throw new Error('接口一直拒绝请求，换个模型试试');
 };
 
-/** GET /models, as most OpenAI-compatible servers offer it. */
 export const listModels = async ({ fetch, baseUrl, apiKey }) => {
   const url = endpointUrl(baseUrl, 'models');
   if (!url) throw new Error('还没有选择服务商或填写接口地址');
@@ -166,7 +202,6 @@ export const listModels = async ({ fetch, baseUrl, apiKey }) => {
 
 const PING_SYSTEM = '只输出一个 JSON 对象：{"ok": true, "word": "一个描述夜晚的中文词"}';
 
-/** "测试连接": the model list (when offered) and one tiny JSON call. */
 export const testConnection = async ({ fetch, baseUrl, apiKey, model, thinkingFields, compat }) => {
   const report = { models: null, modelsError: null, modelListed: null, chat: null, chatError: null };
   try {

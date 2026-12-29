@@ -8,7 +8,7 @@ import { PROFILES, PROFILE_VERSION, TAGS } from '../src/profiles.mjs';
 import { MOD_MODE_PROFILES, createModeCatalog } from '../src/mode-catalog.mjs';
 import { buildSongContext, cleanLines, markChorus, songKeyOf } from '../src/song-context.mjs';
 import { rankModes, inferSongAxes, pickTopCandidates } from '../src/ranker.mjs';
-import { BRIEF_SYSTEM, buildBriefUser, DECIDE_SYSTEM, buildDecideUser, TUNE_SYSTEM, buildTuneUser } from '../src/prompts.mjs';
+import { BRIEF_SYSTEM, buildBriefUser, buildBriefMessages, parseBrief, DECIDE_SYSTEM, buildDecideUser, buildDecideMessages, parseDecision, TUNE_SYSTEM, buildTuneUser, buildManualTuneMessages } from '../src/prompts.mjs';
 import { isSafeMoment } from '../src/director.mjs';
 import { addFeedback, briefPrint, similarity, tasteBias, similarExamples, tasteSummary, describeItem, emptyTaste, TASTE_MAX } from '../src/taste.mjs';
 import { chatJson, listModels, usageOf } from '../src/llm.mjs';
@@ -579,6 +579,162 @@ test('Task 4: inferSongAxes, dual-axis hard guardrails, cooldown anti-repeat, ca
   });
   assert.equal(bothRelaxed.guardRelaxed, 'both');
   assert.ok(bothRelaxed.ranked.length >= 2);
+});
+
+test('Task 5: dual-axis brief prompt, primary+alt+intensity decision prompt, hallucination guard, pure-music & AbortSignal', async () => {
+  // 1) buildBriefMessages includes pace/valence instructions and injects audioSummary
+  const ctx = buildSongContext({
+    song: { id: '20', source: 'netease', title: '夜驱', artist: 'YOASOBI', album: 'THE BOOK' },
+    lines: [line(1, '纯音乐，请欣赏'), line(5, '沉むように溶けてゆくように')],
+    durationSeconds: 260,
+    isPureMusicText: (text) => text.includes('纯音乐，请欣赏'),
+  });
+  assert.equal(ctx.structure.lines, 1, 'isPureMusicText lines are stripped');
+  const briefMsgs = buildBriefMessages(ctx, 'BPM 130，鼓点冲击 0.82，实测高能动感');
+  assert.equal(briefMsgs.length, 2);
+  assert.match(briefMsgs[0].content, /"pace"/);
+  assert.match(briefMsgs[0].content, /"valence"/);
+  assert.match(briefMsgs[1].content, /BPM 130，鼓点冲击 0.82/);
+
+  const pureCtx = buildSongContext({
+    song: { id: '21', source: 'netease', title: '无词曲', artist: '某人', album: '' },
+    lines: [line(0, '纯音乐，请欣赏')],
+    durationSeconds: 180,
+    isPureMusicText: (text) => text.includes('纯音乐'),
+  });
+  assert.equal(pureCtx.instrumental, true);
+
+  const normBrief = parseBrief({
+    summary: '快节奏反差舞曲',
+    pace: 'dynamic',
+    valence: 'melancholic',
+    tags: ['流行', '不存在标签'],
+    energy: { overall: 1.4, verse: 0.5, chorus: 0.9 },
+    visual: { motion: 0.85, density: 0.6, warmth: 0.5, space: 0.5, story: 0.7 },
+    confidence: 0.9,
+  });
+  assert.equal(normBrief.pace, 'dynamic');
+  assert.equal(normBrief.valence, 'melancholic');
+  assert.deepEqual(normBrief.tags, ['流行']);
+  assert.equal(normBrief.energy.overall, 1);
+
+  // 2) buildDecideMessages handles third-party mods outside static PROFILES without throwing,
+  //    notes no-tuning for third-party mods, and requests altMode / altParams / animationIntensity
+  const catalog = createModeCatalog();
+  const candidates = [
+    {
+      id: 'mod:huajian:stage',
+      score: 0.94,
+      profile: catalog.profileOf('mod:huajian:stage'),
+      modeInfo: { id: 'mod:huajian:stage', label: '花笺', kind: 'mod', tuning: {}, beatEffects: [] },
+    },
+    {
+      id: 'miro',
+      score: 0.89,
+      profile: catalog.profileOf('miro'),
+      modeInfo: {
+        id: 'miro',
+        label: '米偌',
+        kind: 'builtin',
+        tuning: { snowNight: { type: 'boolean', defaultValue: false } },
+        beatEffects: [],
+      },
+    },
+  ];
+  const decideMsgs = buildDecideMessages(normBrief, candidates, [{ id: 'machi', label: '町景' }], {
+    title: '夜驱',
+    artist: 'YOASOBI',
+    recentModes: ['nebbia', 'partita'],
+    audioSummary: 'BPM 130，高能动感',
+  });
+  assert.equal(decideMsgs.length, 2);
+  assert.match(decideMsgs[0].content, /altMode/);
+  assert.match(decideMsgs[0].content, /altParams/);
+  assert.match(decideMsgs[0].content, /animationIntensity/);
+  assert.match(decideMsgs[1].content, /mod:huajian:stage（花笺/);
+  assert.match(decideMsgs[1].content, /第三方模组无需调参/);
+  assert.match(decideMsgs[1].content, /nebbia/);
+
+  // Manual tune messages also accept dynamic modeInfo + profile
+  const tuneMsgs = buildManualTuneMessages(normBrief, candidates[1].modeInfo, candidates[1].profile, { title: '夜驱', artist: 'YOASOBI' });
+  assert.equal(tuneMsgs.length, 2);
+  assert.match(tuneMsgs[1].content, /snowNight\(true\|false\)/);
+
+  // 3) parseDecision guards against hallucinated mode / altMode, clamps animationIntensity, enforces altMode !== mode
+  const validSet = new Set(['mod:huajian:stage', 'miro', 'machi']);
+  const d1 = parseDecision({
+    mode: 'mod:hallucinated:999',
+    altMode: 'miro',
+    altParams: { snowNight: true },
+    animationIntensity: 'turbo-ultra',
+    params: { foo: 1 },
+    beatEffects: { 'machi.neonPulse': { on: true, strength: 1.2 } },
+    reason: '测试防幻觉',
+    confidence: 0.8,
+  }, validSet);
+  assert.equal(d1.mode, null, 'hallucinated mode rejected');
+  assert.equal(d1.altMode, 'miro');
+  assert.equal(d1.animationIntensity, 'normal', 'invalid intensity falls back to normal');
+
+  const d2 = parseDecision({
+    mode: 'miro',
+    altMode: 'miro',
+    animationIntensity: 'calm',
+    reason: '主备撞名拦截',
+    confidence: 0.75,
+  }, validSet);
+  assert.equal(d2.mode, 'miro');
+  assert.equal(d2.altMode, null, 'altMode equal to mode rejected');
+  assert.equal(d2.animationIntensity, 'calm');
+
+  // 4) llm supports reasoning_effort: 'none' fallback and AbortSignal cancellation
+  const pickyReasoningServer = fakeServer({ rejects: [] });
+  const origFetch = pickyReasoningServer.fetch;
+  let sawNone = false;
+  const customFetch = async (url, init) => {
+    const body = JSON.parse(init.body);
+    if (body.reasoning_effort === 'none') {
+      sawNone = true;
+      return {
+        ok: false,
+        status: 400,
+        statusText: 'Bad Request',
+        text: () => JSON.stringify({ error: { message: "Invalid value: 'none'. Supported values are: 'low', 'medium', 'high'." } }),
+        json: () => ({}),
+      };
+    }
+    return origFetch(url, init);
+  };
+  const rRes = await chatJson({
+    fetch: customFetch,
+    baseUrl: 'https://api.openai.com/v1',
+    apiKey: 'sk-test',
+    model: 'o3-mini',
+    temperature: 0.3,
+    thinkingFields: { reasoning_effort: 'none' },
+    system: 's',
+    user: 'u',
+  });
+  assert.equal(sawNone, true);
+  assert.equal(rRes.compat.reasoningEffort, 'low');
+  assert.equal(pickyReasoningServer.seen[0].body.reasoning_effort, 'low');
+
+  const controller = new AbortController();
+  const slowFetch = () => new Promise((resolve) => { setTimeout(() => resolve({ ok: true, json: () => ({}) }), 5000).unref?.(); });
+  setTimeout(() => controller.abort(), 15);
+  await assert.rejects(
+    chatJson({
+      fetch: slowFetch,
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: 'sk-test',
+      model: 'gpt-4o-mini',
+      temperature: 0.3,
+      system: 's',
+      user: 'u',
+      signal: controller.signal,
+    }),
+    (err) => err.name === 'AbortError' || /取消/.test(err.message),
+  );
 });
 
 test('decision prompt carries top-3 detail and the rest as one-liners', () => {

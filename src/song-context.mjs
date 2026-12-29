@@ -1,15 +1,15 @@
 // Turns a song and its lyric lines into what the brief prompt needs: cleaned
-// lines (credits removed), chorus marks (the source's own, plus repeated lines:
-// M0 found sources tag only part of the chorus), a compact text form, and a few
-// objective structure numbers that stand in for audio until M3.
+// lines (credits & pure-music placeholders removed), chorus marks, compact text,
+// objective structure numbers, and optional real-time/cached audio summary.
 
 const CREDIT_PATTERN = /^\s*(作词|作曲|编曲|词|曲|制作人|监制|出品|发行|混音|母带|录音|和声|和音|配唱|吉他|贝斯|鼓|键盘|弦乐|钢琴|企划|统筹|OP|SP|ISRC|Lyrics?|Lyricist|Composer|Compose[rd]?|Arrange[rd]?|Arrangement|Producer|Produced|Mix(?:ed|ing)?|Master(?:ed|ing)?)\s*(by)?\s*[:：]/i;
 const NOTICE_PATTERN = /(未经|著作权|版权所有|享有本翻译作品|TME|QQ音乐|网易云音乐|酷狗)/;
+const PURE_MUSIC_FALLBACK = /^\s*(纯音乐[，,\s]*请欣赏|此歌曲为没有填词的纯音乐[，,\s]*请您欣赏|instrumental)\s*$/i;
 
 const MAX_LINES_FULL = 120;
 const MAX_CHARS_PER_LINE = 80;
 
-/** Per-song key: `source:id`, or `title|artist` when there is no id (Folium's advice). */
+/** Per-song key: `source:id`, or `t:title|artist` when there is no id. */
 export const songKeyOf = (song) => {
   if (!song) return null;
   if (song.id) return `${song.source ?? 'unknown'}:${song.id}`;
@@ -26,17 +26,17 @@ const clock = (seconds) => {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 };
 
-export const cleanLines = (lines) => (Array.isArray(lines) ? lines : [])
-  .filter((line) => {
-    const text = String(line?.fullText ?? '').trim();
-    return text && !CREDIT_PATTERN.test(text) && !NOTICE_PATTERN.test(text);
-  });
+export const cleanLines = (lines, isPureMusicText = null) => {
+  const checkPure = typeof isPureMusicText === 'function'
+    ? (t) => Boolean(isPureMusicText(t)) || PURE_MUSIC_FALLBACK.test(t)
+    : (t) => PURE_MUSIC_FALLBACK.test(t);
+  return (Array.isArray(lines) ? lines : [])
+    .filter((line) => {
+      const text = String(line?.fullText ?? '').trim();
+      return text && !CREDIT_PATTERN.test(text) && !NOTICE_PATTERN.test(text) && !checkPure(text);
+    });
+};
 
-/**
- * Lines with a chorus mark: the source's `isChorus`, or a line whose text recurs
- * and sits in a run of at least two recurring lines (a lone repeated "oh" is not
- * a chorus).
- */
 export const markChorus = (lines) => {
   const counts = new Map();
   for (const line of lines) {
@@ -50,7 +50,6 @@ export const markChorus = (lines) => {
   });
 };
 
-/** Objective structure numbers: how wordy, how repetitive, how long. */
 export const structureOf = (marked, durationSeconds) => {
   const voiced = marked.filter(({ line }) => Number.isFinite(line.endTime) && line.endTime > line.startTime);
   const chars = voiced.reduce((sum, { line }) => sum + normalizeText(line.fullText).length, 0);
@@ -67,10 +66,6 @@ export const structureOf = (marked, durationSeconds) => {
   };
 };
 
-/**
- * `m:ss C 文本 / 翻译`, one line each. Over MAX_LINES_FULL lines, a chorus line
- * already shown twice is folded into a count instead of being repeated.
- */
 export const lyricsText = (marked) => {
   const seen = new Map();
   const rows = [];
@@ -92,9 +87,11 @@ export const lyricsText = (marked) => {
   return rows.join('\n');
 };
 
-/** Everything the brief needs, from a song and its raw lines. */
-export const buildSongContext = ({ song, lines, durationSeconds, theme }) => {
-  const marked = markChorus(cleanLines(lines));
+/** Everything the brief needs, from a song, raw lines, pure-music detector, and optional audio summary. */
+export const buildSongContext = ({ song, lines, durationSeconds, theme, isPureMusicText = null, isPureMusic = false, audioSummary = '' }) => {
+  const forcedPure = isPureMusic === true || isPureMusicText === true;
+  const cleaned = forcedPure ? [] : cleanLines(lines, typeof isPureMusicText === 'function' ? isPureMusicText : null);
+  const marked = markChorus(cleaned);
   return {
     key: songKeyOf(song),
     title: song?.title ?? '',
@@ -103,6 +100,7 @@ export const buildSongContext = ({ song, lines, durationSeconds, theme }) => {
     structure: structureOf(marked, durationSeconds),
     lyrics: marked.length > 0 ? lyricsText(marked) : '',
     theme: theme?.description ? { name: theme.name ?? '', description: String(theme.description).slice(0, 200) } : null,
-    instrumental: marked.length === 0,
+    audioSummary: audioSummary ? String(audioSummary).trim() : '',
+    instrumental: forcedPure || marked.length === 0,
   };
 };
