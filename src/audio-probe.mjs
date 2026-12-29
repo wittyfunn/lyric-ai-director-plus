@@ -10,7 +10,7 @@
 //                                  12 s minimum floor on short tracks, and notifying
 //                                  the UI on first audible sample.
 
-import { songKeyOf } from './song-context.mjs';
+import { songKeyOf, songTitleArtistOf } from './song-context.mjs';
 
 const SAMPLE_INTERVAL_MS = 100;
 const MIN_READY_SECONDS = 45;
@@ -166,6 +166,23 @@ export const detectContradiction = (briefOrPace, audioFp) => {
 export const createAudioProbe = ({ enabled = () => true, onFingerprintReady = null, onCollectingStart = null } = {}) => {
   const accumulators = new Map(); // songKey -> stats
   let activeKey = null;
+  let activeTa = '';
+
+  /**
+   * Resolves the canonical `songKey` for `stageLayers` callbacks: Folia 0.8.4 Stage
+   * snapshots may omit `song.id` (`id: null`, leaving only `title`/`artist`), so we
+   * strictly preserve the active `source:id` key whenever `ctx.song` lacks `id` and
+   * matches (or omits) the current track's `title|artist`.
+   */
+  const resolveProbeKey = (song) => {
+    if (!song) return activeKey;
+    const rawKey = songKeyOf(song);
+    const songTa = songTitleArtistOf(song);
+    if (!song.id && activeKey && !activeKey.startsWith('t:')) {
+      if (!songTa || !activeTa || songTa === activeTa) return activeKey;
+    }
+    return rawKey ?? activeKey;
+  };
 
   const ensureAccumulator = (key, duration = 0) => {
     if (!accumulators.has(key)) {
@@ -240,20 +257,56 @@ export const createAudioProbe = ({ enabled = () => true, onFingerprintReady = nu
   };
 
   const onSongChange = (song) => {
+    if (!song) {
+      if (activeKey) flushIfReady(activeKey);
+      activeKey = null;
+      activeTa = '';
+      return;
+    }
     const nextKey = songKeyOf(song);
+    const nextTa = songTitleArtistOf(song);
+
+    // If `stageLayers.mount` fired a few ms earlier with `id: null` (`t:*`) for this exact track,
+    // migrate its accumulator seamlessly into the resolved `source:id` key without flushing an orphan `t:*` entry!
+    if (nextKey && !nextKey.startsWith('t:') && activeKey && activeKey.startsWith('t:') && nextTa && activeTa === nextTa) {
+      const tempAcc = accumulators.get(activeKey);
+      accumulators.delete(activeKey);
+      if (tempAcc && !accumulators.has(nextKey)) {
+        tempAcc.key = nextKey;
+        accumulators.set(nextKey, tempAcc);
+      }
+      activeKey = nextKey;
+      activeTa = nextTa;
+      ensureAccumulator(nextKey);
+      return;
+    }
+
+    // Conversely, if an `id: null` update arrives for the already-active `source:id` track, keep `activeKey`!
+    if (!song.id && activeKey && !activeKey.startsWith('t:') && (!nextTa || !activeTa || nextTa === activeTa)) {
+      if (nextTa) activeTa = nextTa;
+      return;
+    }
+
     if (activeKey && activeKey !== nextKey) {
       flushIfReady(activeKey);
     }
     activeKey = nextKey;
+    activeTa = nextTa;
     if (nextKey) ensureAccumulator(nextKey);
   };
 
   const onFrame = (ctx, timestamp = undefined) => {
     if (!enabled() || !ctx || ctx.isPreview || ctx.staticMode) return false;
     if (typeof ctx.isPaused === 'function' && ctx.isPaused()) return false;
-    const key = songKeyOf(ctx.song) ?? activeKey;
+    const key = resolveProbeKey(ctx.song);
     if (!key) return false;
-    activeKey = key;
+    if (key !== activeKey) {
+      activeKey = key;
+      const ta = songTitleArtistOf(ctx.song);
+      if (ta) activeTa = ta;
+    } else if (!activeTa && ctx.song) {
+      activeTa = songTitleArtistOf(ctx.song);
+    }
 
     const duration = typeof ctx.getDuration === 'function' ? ctx.getDuration() : 0;
     const acc = ensureAccumulator(key, duration);
@@ -305,9 +358,15 @@ export const createAudioProbe = ({ enabled = () => true, onFingerprintReady = nu
   /** Invisible Folium `stageLayers` mount: zero DOM nodes, zero pointer capture. */
   const mount = (container, ctx) => {
     if (container?.style) container.style.pointerEvents = 'none';
-    const key = songKeyOf(ctx?.song);
+    const key = resolveProbeKey(ctx?.song);
     if (key) {
-      activeKey = key;
+      if (key !== activeKey) {
+        activeKey = key;
+        const ta = songTitleArtistOf(ctx?.song);
+        if (ta) activeTa = ta;
+      } else if (!activeTa && ctx?.song) {
+        activeTa = songTitleArtistOf(ctx.song);
+      }
       const acc = ensureAccumulator(key, typeof ctx?.getDuration === 'function' ? ctx.getDuration() : 0);
       acc.lastSampleTs = null;
     }

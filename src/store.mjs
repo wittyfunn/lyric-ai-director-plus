@@ -8,6 +8,7 @@
 const SONG_PREFIX = 'song:';
 const INDEX_KEY = 'index';
 const RECENT_KEY = 'recentModes';
+const RECENT_OWNER_KEY = 'lastRecentSong';
 const LEGACY_RECENT_KEY = 'recent';
 const REASON_MAX = 60;
 
@@ -279,21 +280,38 @@ export const createStore = (storage, log = null) => {
     return getRecentModesRaw();
   };
 
-  const pushRecentMode = (modeId) => enqueueWrite(async () => {
+  const getLastRecentSongRaw = async () => {
+    const raw = await storage.get(RECENT_OWNER_KEY);
+    if (!raw || typeof raw !== 'object' || typeof raw.key !== 'string' || !raw.key) return null;
+    return { key: raw.key, ta: String(raw.ta ?? '') };
+  };
+
+  const getLastRecentSong = async () => {
+    await writeChain;
+    return getLastRecentSongRaw();
+  };
+
+  const normalizeRecentOwner = (owner) => (owner && typeof owner === 'object' && typeof owner.key === 'string' && owner.key
+    ? { key: owner.key, ta: String(owner.ta ?? '') }
+    : null);
+
+  const pushRecentMode = (modeId, owner = undefined) => enqueueWrite(async () => {
     const cur = await getRecentModesRaw();
     if (!modeId) return cur;
     const next = [modeId, ...cur.filter((id) => id !== modeId)].slice(0, MAX_RECENT_MODES);
     await safeSet(RECENT_KEY, next);
+    if (owner !== undefined) await safeSet(RECENT_OWNER_KEY, normalizeRecentOwner(owner));
     return next;
   });
 
-  const setRecentModes = (modes) => enqueueWrite(async () => {
+  const setRecentModes = (modes, owner = undefined) => enqueueWrite(async () => {
     const deduped = [];
     for (const id of Array.isArray(modes) ? modes : []) {
       if (typeof id === 'string' && id && !deduped.includes(id)) deduped.push(id);
       if (deduped.length >= MAX_RECENT_MODES) break;
     }
     await safeSet(RECENT_KEY, deduped);
+    if (owner !== undefined) await safeSet(RECENT_OWNER_KEY, normalizeRecentOwner(owner));
     return deduped;
   });
 
@@ -351,6 +369,7 @@ export const createStore = (storage, log = null) => {
     getModeProfiles,
     saveModeProfiles,
     getRecentModes,
+    getLastRecentSong,
     pushRecentMode,
     setRecentModes,
     getTaste,

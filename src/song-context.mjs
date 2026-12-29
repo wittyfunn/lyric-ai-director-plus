@@ -16,6 +16,28 @@ export const songKeyOf = (song) => {
   return `t:${song.title}|${song.artist}`;
 };
 
+/** Normalized `title|artist` fingerprint for reconciling `id: null` stage objects with `source:id` tracks. */
+export const songTitleArtistOf = (song) => {
+  if (!song) return '';
+  const title = String(song.title ?? '').trim().toLowerCase();
+  const artist = String(song.artist ?? '').trim().toLowerCase();
+  if (!title && !artist) return '';
+  return `${title}|${artist}`;
+};
+
+/**
+ * True when two `{ key, ta }` descriptors refer to the same track (exact key match,
+ * or one side has fallback `t:*` without provider id while sharing normalized `title|artist`).
+ */
+export const isSameTrackIdentity = (a, b) => {
+  if (!a || !b) return false;
+  if (a.key && b.key && a.key === b.key) return true;
+  const aHasId = Boolean(a.key && !String(a.key).startsWith('t:'));
+  const bHasId = Boolean(b.key && !String(b.key).startsWith('t:'));
+  if (aHasId && bHasId) return false;
+  return Boolean(a.ta && b.ta && a.ta === b.ta);
+};
+
 const normalizeText = (text) => String(text ?? '').replace(/[\s\p{P}\p{S}]+/gu, '').toLowerCase();
 const clip = (text) => {
   const flat = String(text ?? '').replace(/\s+/g, ' ').trim();

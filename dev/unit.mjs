@@ -2119,5 +2119,185 @@ test('Panel 2.0 Aesthetic Polish: backup stage hint, collapsed readable params (
   dispose();
 });
 
+test('Live Folia 0.8.4 Regressions: duplicate songChanged self-collision, restart same-song immunity, freshly-prepared applied phase & stageLayers id:null key preservation', async () => {
+  const rawStorage = new Map();
+  const storageObj = {
+    get: async (k) => (rawStorage.has(k) ? structuredClone(rawStorage.get(k)) : undefined),
+    set: async (k, v) => { rawStorage.set(k, structuredClone(v)); },
+    delete: async (k) => { rawStorage.delete(k); },
+  };
+
+  const sampleLines = [
+    { startTime: 2, endTime: 5, fullText: '天津老巷腊八醋素饺子', isChorus: false },
+    { startTime: 6, endTime: 10, fullText: '小王攥着车票离开故乡', isChorus: true },
+  ];
+  const songPrev = { id: '1423299026', source: 'netease', title: 'CHO-DARI- COVER', artist: '久遠千歳 / 23.exe', ref: 'r_prev' };
+  const songNext = { id: '2061718708', source: 'netease', title: '津味儿素', artist: '黑麦(BlackMic)', ref: 'r_next' };
+
+  let curPlaying = songPrev;
+  let curMode = 'classic';
+  let curIntensity = 'normal';
+  const tunings = {
+    classic: {},
+    tempera: { cameraIntensity: 1 },
+    pendolo: { tickSnappiness: 1 },
+    sonnet: { cameraIntensity: 1 },
+    machi: { motionSpeed: 1 },
+  };
+
+  const makeMockFolium = () => ({
+    modId: 'lyric-ai-director-plus',
+    host: { folium: { major: 2, minor: 4 } },
+    log: { info() {}, warn() {}, error() {} },
+    ui: { toast() {}, openPlayerPanel() {} },
+    visualizer: {
+      listModes: () => [
+        { id: 'classic', label: '流光', kind: 'builtin', tuning: {}, beatEffects: [] },
+        { id: 'tempera', label: '蛋彩', kind: 'builtin', tuning: { cameraIntensity: { type: 'number', min: 0.5, max: 2 } }, beatEffects: [] },
+        { id: 'pendolo', label: '摆锤', kind: 'builtin', tuning: { tickSnappiness: { type: 'number', min: 0.5, max: 2 } }, beatEffects: [] },
+        { id: 'sonnet', label: '商籁', kind: 'builtin', tuning: { cameraIntensity: { type: 'number', min: 0.5, max: 2 } }, beatEffects: [] },
+        { id: 'machi', label: '町景', kind: 'builtin', tuning: { motionSpeed: { type: 'number', min: 0.5, max: 2 } }, beatEffects: [] },
+      ],
+      getMode: () => curMode,
+      setMode: (m) => { curMode = m; return { ok: true, mode: m }; },
+      getTuning: (m) => ({ ...(tunings[m] ?? {}) }),
+      setTuning: (m, p) => { tunings[m] = { ...(tunings[m] ?? {}), ...p }; return { ok: true, tuning: tunings[m], ignored: [] }; },
+      getBeatEffects: () => ({ smartBeat: 'off', effects: [] }),
+      setBeatEffects: () => ({ ok: true, state: { smartBeat: 'off', effects: [] }, ignored: [] }),
+      getAnimationIntensity: () => curIntensity,
+      setAnimationIntensity: (v) => { curIntensity = v; return { ok: true, intensity: v }; },
+    },
+    events: { on: () => () => {} },
+    playback: {
+      getState: () => ({ song: curPlaying, position: 0, duration: 180, state: 'playing' }),
+      getLoopMode: () => 'off',
+      getQueue: ({ offset = 0 } = {}) => {
+        const items = [{ index: 0, song: songPrev }, { index: 1, song: songNext }];
+        const curIdx = curPlaying?.id === songPrev.id ? 0 : 1;
+        return { kind: 'queue', version: 'v1', length: 2, currentIndex: curIdx, items: items.filter((it) => it.index >= offset) };
+      },
+    },
+    omni: {
+      getLyrics: async () => ({ isPureMusic: false, lines: sampleLines }),
+    },
+    lyrics: { getLines: () => sampleLines, isPureMusicText: () => false },
+    storage: storageObj,
+    secrets: { get: async () => 'sk-live', subscribe: () => () => {} },
+    net: {
+      fetch: async (_url, init) => {
+        const body = JSON.parse(init.body);
+        const sys = body.messages[0].content;
+        const usr = body.messages[1].content;
+        let reply;
+        if (sys.includes('你是音乐分析师')) {
+          reply = {
+            summary: '天津老巷怀旧叙事',
+            pace: 'medium',
+            valence: 'melancholic',
+            mood: ['怀旧'],
+            tags: ['说唱', '叙事'],
+            energy: { overall: 0.45 },
+            visual: { motion: 0.45, density: 0.5, warmth: 0.5, space: 0.5, story: 0.85 },
+            known: false,
+            confidence: 0.82,
+          };
+        } else if (usr.includes('CHO-DARI- COVER')) {
+          reply = { mode: 'machi', altMode: 'classic', animationIntensity: 'normal', params: {}, beatEffects: {}, reason: '前曲选町景', confidence: 0.86 };
+        } else {
+          reply = { mode: 'pendolo', altMode: 'sonnet', animationIntensity: 'calm', params: { tickSnappiness: 1.2 }, beatEffects: {}, reason: '钟表摆锤贴合老巷叙事', confidence: 0.84 };
+        }
+        const payload = { choices: [{ message: { content: JSON.stringify(reply) } }], usage: { prompt_tokens: 50, completion_tokens: 20 } };
+        return {
+          ok: true,
+          status: 200,
+          json: () => payload,
+          text: () => JSON.stringify(payload),
+        };
+      },
+    },
+  });
+
+  const folium1 = makeMockFolium();
+  const store1 = createStore(storageObj);
+  const host1 = createHostAdapter(folium1);
+  const settingsFn = () => ({
+    provider: 'openai', baseUrl: '', model: 'gpt-4o-mini', thinking: 'none', temperature: 0.2,
+    autoDecide: true, applyParams: true, beatFx: false, adjustIntensity: true,
+    audioProbe: true, describeMods: false, learnTaste: false, remember: true,
+    prefetch: true, economy: false, userHint: '', currency: '¥', priceIn: 0, priceOut: 0,
+  });
+  const dir1 = createDirector({ folium: folium1, host: host1, store: store1, settings: settingsFn, userChangeGraceMs: 20, maxSafeWaitMs: 60 });
+  await dir1.start();
+
+  // Wait until songPrev ('machi') is applied AND prepare() finishes prefetching songNext ('pendolo', alt 'sonnet')
+  for (let i = 0; i < 60; i += 1) {
+    if (curMode === 'machi' && dir1.getState().next?.phase === 'ready') break;
+    await new Promise((r) => setTimeout(r, 40));
+  }
+  assert.equal(curMode, 'machi', 'previous song applied machi');
+  assert.equal(dir1.getState().next?.phase, 'ready', 'songNext was prefetched while songPrev played');
+  assert.equal(dir1.getState().next?.decision?.mode, 'pendolo', 'prefetched primary mode for songNext is pendolo');
+
+  // ③ Switch to freshly-prepared songNext (#1 playback.songChanged): must apply 'pendolo' with phase === 'applied' (NOT 'remembered')!
+  curPlaying = songNext;
+  await dir1.onSongChanged(songNext);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(curMode, 'pendolo', '1st songChanged applies primary mode pendolo');
+  assert.equal(dir1.getState().current?.phase, 'applied', 'freshly-prepared unheard song must show phase="applied", not "remembered"');
+  assert.equal(dir1.getState().current?.prepared, true, 'current.prepared flag remains true');
+
+  // ① 50ms later, Folia 0.8.4 emits a 2nd playback.songChanged for the SAME song (with enriched coverUrl/album):
+  //    MUST NOT self-collide into altMode 'sonnet', and recentModes MUST occupy only 1 slot for songNext!
+  const enrichedSameSong = { ...songNext, album: '津门旧事', coverUrl: 'https://example.com/cover.jpg' };
+  curPlaying = enrichedSameSong;
+  await dir1.onSongChanged(enrichedSameSong);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(curMode, 'pendolo', '2nd playback.songChanged for same song MUST NOT self-collide into altMode sonnet');
+  assert.notEqual(dir1.getState().current?.phase, 'anti-repeat', 'must never enter anti-repeat against itself');
+  assert.deepEqual(await store1.getRecentModes(), ['pendolo', 'machi'], 'each song occupies strictly 1 slot in recentModes');
+
+  // ④ stageLayers passes ctx.song with `{ id: null, title, artist }`:
+  //    audio fingerprint & recalibration MUST land on `song:netease:2061718708`, with ZERO `song:t:*` orphan keys!
+  let frameHandler = null;
+  const stageCtxIdNull = {
+    song: { id: null, title: '津味儿素', artist: '黑麦(BlackMic)', album: '津门旧事' },
+    lines: sampleLines,
+    isPreview: false,
+    staticMode: false,
+    isPaused: () => false,
+    getDuration: () => 40, // short duration -> ready threshold = max(12, 20) = 20s
+    getLineIndex: () => 0,
+    audio: { getPower: () => 0.78, getBands: () => ({ bass: 0.76, lowMid: 0.7 }) },
+    onFrame: (cb) => { frameHandler = cb; return () => {}; },
+  };
+  const unmountStage = dir1.audioProbe.mount({ style: {} }, stageCtxIdNull);
+  for (let ts = 0; ts <= 21000; ts += 100) frameHandler(ts);
+  await new Promise((r) => setTimeout(r, 40));
+  unmountStage();
+
+  const orphanKeys = [...rawStorage.keys()].filter((k) => k.startsWith('song:t:'));
+  assert.deepEqual(orphanKeys, [], 'stageLayers ctx.song with id:null must NEVER create song:t:* orphan keys');
+  const mainEntry = await store1.getSong('netease:2061718708');
+  assert.equal(mainEntry?.a?.ph, 'd', 'measured audio fingerprint lands directly on primary song:netease:2061718708 record');
+  assert.equal(mainEntry?.recal, 1, 'contradiction with calm/medium decision flags recal=1 on primary record');
+
+  // Clear recal so we can directly test ② restart/reload remembered routing immunity on the exact same song!
+  await store1.setRecalibrate('netease:2061718708', false);
+  dir1.stop();
+
+  // ② Simulate Folia restart / mod hot-reload while `netease:2061718708` is STILL the active song and `recentModes[0] === 'pendolo'`:
+  //    New director instance must recognize `lastRecentSong` owns `recentModes[0]` and NEVER self-collide!
+  const folium2 = makeMockFolium();
+  const store2 = createStore(storageObj);
+  const host2 = createHostAdapter(folium2);
+  const dir2 = createDirector({ folium: folium2, host: host2, store: store2, settings: settingsFn, userChangeGraceMs: 20, maxSafeWaitMs: 60 });
+  await dir2.start();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(curMode, 'pendolo', 'restarting/reloading on the same song must NOT self-collide into altMode sonnet');
+  assert.equal(dir2.getState().current?.phase, 'remembered', 'replaying an already-persisted song shows phase="remembered"');
+  assert.deepEqual(await store2.getRecentModes(), ['pendolo', 'machi'], 'prior recent history preserved across reload');
+  dir2.stop();
+});
+
 for (const run of pending) await run();
 console.log(`\n${passed} passed`);

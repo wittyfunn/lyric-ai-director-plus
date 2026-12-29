@@ -1,4 +1,4 @@
-// AI 歌词动画导演 Plus 2.0（听感双核版）— Folium 2 client entry point.
+// 花笺出品 · AI 歌词舞台总控 2.0（听感双核版）— Folium 2 client entry point.
 // Wires settings, live audio perception `stageLayers`, dual visualizer events,
 // player panel tab, and commands to the dual-core director.
 
@@ -72,15 +72,15 @@ const SETTINGS = [
 export default async function activate(folium) {
   if (!isHostSupported(folium)) {
     try {
-      folium.ui?.toast?.('AI 歌词动画导演 Plus 2.0 需要 Folia 0.8.0（Folium 2 / 1.8+）或更新版本', { type: 'error' });
+      folium.ui?.toast?.('花笺出品 · AI 歌词舞台总控 2.0 需要 Folia 0.8.0（Folium 2 / 1.8+）或更新版本', { type: 'error' });
     } catch {}
     return undefined;
   }
 
   const section = folium.registries.settingsSections.register({
     id: 'main',
-    label: T('AI 歌词动画导演 Plus', 'AI lyric director Plus'),
-    description: T('选服务商、填模型名和 API 密钥，然后在播放器面板「AI 导演」里点“测试连接”', 'Pick a provider, model and key, then "Test connection" in the panel'),
+    label: T('花笺出品 · AI 歌词舞台总控', 'Huajian · AI Lyric Stage Control'),
+    description: T('选服务商、填模型名和 API 密钥，然后在播放器面板「舞台总控」里点“测试连接”', 'Pick a provider, model and key, then "Test connection" in the Stage Control panel'),
     settings: SETTINGS,
   });
 
@@ -148,7 +148,7 @@ export default async function activate(folium) {
 
   folium.registries.playerPanelTabs.register({
     id: PANEL_ID,
-    label: T('AI 导演', 'AI director'),
+    label: T('舞台总控', 'Stage Control'),
     icon: 'sparkles',
     order: 600,
     mount: (container, ctx) => mountPanel(container, ctx, {
@@ -163,16 +163,16 @@ export default async function activate(folium) {
   const command = (id, zh, en, run, keywords = []) => folium.registries.commands.register({
     id,
     label: T(zh, en),
-    keywords: ['ai', '导演', 'director', ...keywords],
+    keywords: ['舞台总控', '舞台', '总控', '花笺', 'ai', '导演', 'stage', 'director', ...keywords],
     run,
   });
-  command('decide', 'AI 导演 Plus：为这首歌决策', 'AI director Plus: decide this song', () => director.decideNow());
-  command('lock', 'AI 导演 Plus：锁定 / 取消锁定这首歌的模式 📌', 'AI director Plus: lock / unlock this song 📌', () => director.toggleLockCurrent(), ['锁定', 'lock']);
-  command('like', 'AI 导演 Plus：这个模式合适 👍', 'AI director Plus: this fits 👍', () => director.feedback('up'), ['喜欢', '合适']);
-  command('dislike', 'AI 导演 Plus：不合适，换一个 👎', 'AI director Plus: does not fit, pick another 👎', () => director.feedback('down'), ['不喜欢', '换']);
-  command('redecide', 'AI 导演 Plus：重新挑选模式', 'AI director Plus: pick again', () => director.decideNow({ force: true }), ['重新']);
-  command('rebrief', 'AI 导演 Plus：重新理解整首歌', 'AI director Plus: re-analyse the song', () => director.decideNow({ force: true, rebrief: true }), ['重新', '分析']);
-  command('test', 'AI 导演 Plus：测试连接', 'AI director Plus: test connection', async () => {
+  command('decide', '舞台总控：为这首歌决策', 'Stage Control: decide this song', () => director.decideNow());
+  command('lock', '舞台总控：锁定 / 取消锁定这首歌的模式 📌', 'Stage Control: lock / unlock this song 📌', () => director.toggleLockCurrent(), ['锁定', 'lock']);
+  command('like', '舞台总控：这个模式合适 👍', 'Stage Control: this fits 👍', () => director.feedback('up'), ['喜欢', '合适']);
+  command('dislike', '舞台总控：不合适，换一个 👎', 'Stage Control: does not fit, pick another 👎', () => director.feedback('down'), ['不喜欢', '换']);
+  command('redecide', '舞台总控：重新挑选模式', 'Stage Control: pick again', () => director.decideNow({ force: true }), ['重新']);
+  command('rebrief', '舞台总控：重新理解整首歌', 'Stage Control: re-analyse the song', () => director.decideNow({ force: true, rebrief: true }), ['重新', '分析']);
+  command('test', '舞台总控：测试连接', 'Stage Control: test connection', async () => {
     const report = await director.testConnection();
     if (report.chatError) return `连接失败：${report.chatError}`;
     if (!report.chat) return report.modelsError ? `获取模型失败：${report.modelsError}` : `连接正常，可用模型 ${report.models?.length ?? 0} 个，请在设置里填模型名`;
@@ -182,7 +182,7 @@ export default async function activate(folium) {
   let evalCommand = null;
   const syncEvalCommand = () => {
     if (settings().devTools && !evalCommand) {
-      evalCommand = command('evaluate', 'AI 导演 Plus：运行评测集', 'AI director Plus: run the evaluation set', () => evaluator.evaluate(), ['评测', 'eval']);
+      evalCommand = command('evaluate', '舞台总控：运行评测集', 'Stage Control: run the evaluation set', () => evaluator.evaluate(), ['评测', 'eval']);
     } else if (!settings().devTools && evalCommand) {
       evalCommand.unregister();
       evalCommand = null;
@@ -190,8 +190,8 @@ export default async function activate(folium) {
   };
   syncEvalCommand();
 
-  command('restore', 'AI 导演 Plus：恢复原来的设置', 'AI director Plus: restore my settings', () => director.restoreSnapshot(), ['恢复', '还原']);
-  command('open', 'AI 导演 Plus：打开面板', 'AI director Plus: open panel', () => {
+  command('restore', '舞台总控：恢复原来的设置', 'Stage Control: restore my settings', () => director.restoreSnapshot(), ['恢复', '还原']);
+  command('open', '舞台总控：打开面板', 'Stage Control: open panel', () => {
     folium.ui.openPlayerPanel(PANEL_ID);
     return '已打开';
   }, ['面板']);

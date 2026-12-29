@@ -1,4 +1,4 @@
-// AI 歌词动画导演 Plus 2.0.0 — built from src/ by dev/build.mjs; edit src/, not this file.
+// 花笺出品 · AI 歌词舞台总控 2.0.0 — built from src/ by dev/build.mjs; edit src/, not this file.
 // Source modules are kept in separate scopes below, in dependency order.
 
 // ---- src/params.mjs
@@ -964,6 +964,7 @@ const __store = (() => {
 const SONG_PREFIX = 'song:';
 const INDEX_KEY = 'index';
 const RECENT_KEY = 'recentModes';
+const RECENT_OWNER_KEY = 'lastRecentSong';
 const LEGACY_RECENT_KEY = 'recent';
 const REASON_MAX = 60;
 
@@ -1235,21 +1236,38 @@ const createStore = (storage, log = null) => {
     return getRecentModesRaw();
   };
 
-  const pushRecentMode = (modeId) => enqueueWrite(async () => {
+  const getLastRecentSongRaw = async () => {
+    const raw = await storage.get(RECENT_OWNER_KEY);
+    if (!raw || typeof raw !== 'object' || typeof raw.key !== 'string' || !raw.key) return null;
+    return { key: raw.key, ta: String(raw.ta ?? '') };
+  };
+
+  const getLastRecentSong = async () => {
+    await writeChain;
+    return getLastRecentSongRaw();
+  };
+
+  const normalizeRecentOwner = (owner) => (owner && typeof owner === 'object' && typeof owner.key === 'string' && owner.key
+    ? { key: owner.key, ta: String(owner.ta ?? '') }
+    : null);
+
+  const pushRecentMode = (modeId, owner = undefined) => enqueueWrite(async () => {
     const cur = await getRecentModesRaw();
     if (!modeId) return cur;
     const next = [modeId, ...cur.filter((id) => id !== modeId)].slice(0, MAX_RECENT_MODES);
     await safeSet(RECENT_KEY, next);
+    if (owner !== undefined) await safeSet(RECENT_OWNER_KEY, normalizeRecentOwner(owner));
     return next;
   });
 
-  const setRecentModes = (modes) => enqueueWrite(async () => {
+  const setRecentModes = (modes, owner = undefined) => enqueueWrite(async () => {
     const deduped = [];
     for (const id of Array.isArray(modes) ? modes : []) {
       if (typeof id === 'string' && id && !deduped.includes(id)) deduped.push(id);
       if (deduped.length >= MAX_RECENT_MODES) break;
     }
     await safeSet(RECENT_KEY, deduped);
+    if (owner !== undefined) await safeSet(RECENT_OWNER_KEY, normalizeRecentOwner(owner));
     return deduped;
   });
 
@@ -1307,6 +1325,7 @@ const createStore = (storage, log = null) => {
     getModeProfiles,
     saveModeProfiles,
     getRecentModes,
+    getLastRecentSong,
     pushRecentMode,
     setRecentModes,
     getTaste,
@@ -1346,6 +1365,28 @@ const songKeyOf = (song) => {
   if (!song) return null;
   if (song.id) return `${song.source ?? 'unknown'}:${song.id}`;
   return `t:${song.title}|${song.artist}`;
+};
+
+/** Normalized `title|artist` fingerprint for reconciling `id: null` stage objects with `source:id` tracks. */
+const songTitleArtistOf = (song) => {
+  if (!song) return '';
+  const title = String(song.title ?? '').trim().toLowerCase();
+  const artist = String(song.artist ?? '').trim().toLowerCase();
+  if (!title && !artist) return '';
+  return `${title}|${artist}`;
+};
+
+/**
+ * True when two `{ key, ta }` descriptors refer to the same track (exact key match,
+ * or one side has fallback `t:*` without provider id while sharing normalized `title|artist`).
+ */
+const isSameTrackIdentity = (a, b) => {
+  if (!a || !b) return false;
+  if (a.key && b.key && a.key === b.key) return true;
+  const aHasId = Boolean(a.key && !String(a.key).startsWith('t:'));
+  const bHasId = Boolean(b.key && !String(b.key).startsWith('t:'));
+  if (aHasId && bHasId) return false;
+  return Boolean(a.ta && b.ta && a.ta === b.ta);
 };
 
 const normalizeText = (text) => String(text ?? '').replace(/[\s\p{P}\p{S}]+/gu, '').toLowerCase();
@@ -1436,7 +1477,7 @@ const buildSongContext = ({ song, lines, durationSeconds, theme, isPureMusicText
     instrumental: forcedPure || marked.length === 0,
   };
 };
-return { songKeyOf, cleanLines, markChorus, structureOf, lyricsText, buildSongContext };
+return { songKeyOf, songTitleArtistOf, isSameTrackIdentity, cleanLines, markChorus, structureOf, lyricsText, buildSongContext };
 })();
 
 // ---- src/profiles.mjs
@@ -2861,7 +2902,7 @@ const __audio_probe = (() => {
 //                                  12 s minimum floor on short tracks, and notifying
 //                                  the UI on first audible sample.
 
-const { songKeyOf } = __song_context;
+const { songKeyOf, songTitleArtistOf } = __song_context;
 
 const SAMPLE_INTERVAL_MS = 100;
 const MIN_READY_SECONDS = 45;
@@ -3017,6 +3058,23 @@ const detectContradiction = (briefOrPace, audioFp) => {
 const createAudioProbe = ({ enabled = () => true, onFingerprintReady = null, onCollectingStart = null } = {}) => {
   const accumulators = new Map(); // songKey -> stats
   let activeKey = null;
+  let activeTa = '';
+
+  /**
+   * Resolves the canonical `songKey` for `stageLayers` callbacks: Folia 0.8.4 Stage
+   * snapshots may omit `song.id` (`id: null`, leaving only `title`/`artist`), so we
+   * strictly preserve the active `source:id` key whenever `ctx.song` lacks `id` and
+   * matches (or omits) the current track's `title|artist`.
+   */
+  const resolveProbeKey = (song) => {
+    if (!song) return activeKey;
+    const rawKey = songKeyOf(song);
+    const songTa = songTitleArtistOf(song);
+    if (!song.id && activeKey && !activeKey.startsWith('t:')) {
+      if (!songTa || !activeTa || songTa === activeTa) return activeKey;
+    }
+    return rawKey ?? activeKey;
+  };
 
   const ensureAccumulator = (key, duration = 0) => {
     if (!accumulators.has(key)) {
@@ -3091,20 +3149,56 @@ const createAudioProbe = ({ enabled = () => true, onFingerprintReady = null, onC
   };
 
   const onSongChange = (song) => {
+    if (!song) {
+      if (activeKey) flushIfReady(activeKey);
+      activeKey = null;
+      activeTa = '';
+      return;
+    }
     const nextKey = songKeyOf(song);
+    const nextTa = songTitleArtistOf(song);
+
+    // If `stageLayers.mount` fired a few ms earlier with `id: null` (`t:*`) for this exact track,
+    // migrate its accumulator seamlessly into the resolved `source:id` key without flushing an orphan `t:*` entry!
+    if (nextKey && !nextKey.startsWith('t:') && activeKey && activeKey.startsWith('t:') && nextTa && activeTa === nextTa) {
+      const tempAcc = accumulators.get(activeKey);
+      accumulators.delete(activeKey);
+      if (tempAcc && !accumulators.has(nextKey)) {
+        tempAcc.key = nextKey;
+        accumulators.set(nextKey, tempAcc);
+      }
+      activeKey = nextKey;
+      activeTa = nextTa;
+      ensureAccumulator(nextKey);
+      return;
+    }
+
+    // Conversely, if an `id: null` update arrives for the already-active `source:id` track, keep `activeKey`!
+    if (!song.id && activeKey && !activeKey.startsWith('t:') && (!nextTa || !activeTa || nextTa === activeTa)) {
+      if (nextTa) activeTa = nextTa;
+      return;
+    }
+
     if (activeKey && activeKey !== nextKey) {
       flushIfReady(activeKey);
     }
     activeKey = nextKey;
+    activeTa = nextTa;
     if (nextKey) ensureAccumulator(nextKey);
   };
 
   const onFrame = (ctx, timestamp = undefined) => {
     if (!enabled() || !ctx || ctx.isPreview || ctx.staticMode) return false;
     if (typeof ctx.isPaused === 'function' && ctx.isPaused()) return false;
-    const key = songKeyOf(ctx.song) ?? activeKey;
+    const key = resolveProbeKey(ctx.song);
     if (!key) return false;
-    activeKey = key;
+    if (key !== activeKey) {
+      activeKey = key;
+      const ta = songTitleArtistOf(ctx.song);
+      if (ta) activeTa = ta;
+    } else if (!activeTa && ctx.song) {
+      activeTa = songTitleArtistOf(ctx.song);
+    }
 
     const duration = typeof ctx.getDuration === 'function' ? ctx.getDuration() : 0;
     const acc = ensureAccumulator(key, duration);
@@ -3156,9 +3250,15 @@ const createAudioProbe = ({ enabled = () => true, onFingerprintReady = null, onC
   /** Invisible Folium `stageLayers` mount: zero DOM nodes, zero pointer capture. */
   const mount = (container, ctx) => {
     if (container?.style) container.style.pointerEvents = 'none';
-    const key = songKeyOf(ctx?.song);
+    const key = resolveProbeKey(ctx?.song);
     if (key) {
-      activeKey = key;
+      if (key !== activeKey) {
+        activeKey = key;
+        const ta = songTitleArtistOf(ctx?.song);
+        if (ta) activeTa = ta;
+      } else if (!activeTa && ctx?.song) {
+        activeTa = songTitleArtistOf(ctx.song);
+      }
       const acc = ensureAccumulator(key, typeof ctx?.getDuration === 'function' ? ctx.getDuration() : 0);
       acc.lastSampleTs = null;
     }
@@ -3903,7 +4003,7 @@ const __director = (() => {
 //   - Dual-layer audio perception (`folium.analysis` + `stageLayers` probe + post-listen `recal`).
 //   - Silent background batch recognition of unknown third-party mods (`describeMods`).
 
-const { buildSongContext, cleanLines, songKeyOf } = __song_context;
+const { buildSongContext, cleanLines, songKeyOf, songTitleArtistOf, isSameTrackIdentity } = __song_context;
 const { buildBriefMessages, parseBrief, buildDecideMessages, parseDecision, buildManualTuneMessages } = __prompts;
 const { rankModes, inferSongAxes, pickTopCandidates } = __ranker;
 const { sanitizeParams, sanitizeEffects } = __params;
@@ -3983,6 +4083,7 @@ const createDirector = ({
   let lastTheme = { theme: null, at: 0 };
   let totals = { calls: 0, input: 0, output: 0, cached: 0, cost: 0 };
   let recentModes = [];
+  let lastRecentSong = null;
   let taste = emptyTaste();
   let settleTimer = null;
   let prepareTimer = null;
@@ -4048,6 +4149,7 @@ const createDirector = ({
           const alreadyCalibrated = current?.key === songKey && current?.usedRealAudio;
           if (!alreadyCalibrated && shouldFlagRecalibrate(activeBrief, activeDecision, fp)) {
             await store.setRecalibrate(songKey, true);
+            if (current?.key === songKey) current.pendingRecal = true;
           }
         }
         if (current?.key === songKey) {
@@ -4068,15 +4170,19 @@ const createDirector = ({
   const pureMusicDetector = () => (typeof folium?.lyrics?.isPureMusicText === 'function' ? (t) => folium.lyrics.isPureMusicText(t) : null);
   const beatFxOn = () => settings().beatFx !== false && ['on', 'cached'].includes(host.beatMode());
 
-  // [P1-5] Single-slot per-song recentModes update based on `target.priorRecent`
+  // [P1-5 + Defense B] Single-slot per-song recentModes update bound to `lastRecentSong` owner identity
   const recordSongRecentMode = async (target, modeId) => {
     if (!modeId) return;
     const base = Array.isArray(target?.priorRecent) ? target.priorRecent : recentModes;
     const nextRecent = [modeId, ...base.filter((id) => id !== modeId)].slice(0, 4);
+    const owner = target?.key
+      ? { key: target.key, ta: target.ta || songTitleArtistOf(target.song) }
+      : undefined;
+    if (owner) lastRecentSong = owner;
     if (typeof store.setRecentModes === 'function') {
-      recentModes = await store.setRecentModes(nextRecent).catch(() => nextRecent);
+      recentModes = await store.setRecentModes(nextRecent, owner).catch(() => nextRecent);
     } else {
-      recentModes = await store.pushRecentMode(modeId).catch(() => nextRecent);
+      recentModes = await store.pushRecentMode(modeId, owner).catch(() => nextRecent);
     }
   };
 
@@ -4103,10 +4209,10 @@ const createDirector = ({
   const endpoint = async () => {
     const values = settings();
     const baseUrl = baseUrlFor(values);
-    if (!baseUrl) throw Object.assign(new Error('还没有选择服务商（设置 → 模组 → AI 歌词动画导演 Plus）'), { code: 'no-config' });
+    if (!baseUrl) throw Object.assign(new Error('还没有选择服务商（设置 → 模组 → 花笺出品 · AI 歌词舞台总控）'), { code: 'no-config' });
     if (!values.model) throw Object.assign(new Error('还没有填写模型名（可以先点“测试连接”看看有哪些）'), { code: 'no-config' });
     const apiKey = (await folium.secrets.get('apiKey')) ?? '';
-    if (!apiKey && !isLocalUrl(baseUrl)) throw Object.assign(new Error('还没有填写 API 密钥（设置 → 模组 → AI 歌词动画导演 Plus）'), { code: 'no-key' });
+    if (!apiKey && !isLocalUrl(baseUrl)) throw Object.assign(new Error('还没有填写 API 密钥（设置 → 模组 → 花笺出品 · AI 歌词舞台总控）'), { code: 'no-key' });
     const method = thinkingMethodFor({ method: values.thinking, provider: values.provider, url: baseUrl });
     const compatKey = `compat:${baseUrl}|${values.model}`;
     return {
@@ -4762,6 +4868,7 @@ const createDirector = ({
       message: '',
       usage: { calls: 0, input: 0, output: 0, cached: 0, cost: 0 },
       promise: null,
+      freshlyPrepared: false,
     };
     next = job;
     const entry = (await store.getSong(key)) ?? {};
@@ -4772,6 +4879,7 @@ const createDirector = ({
       return;
     }
 
+    job.freshlyPrepared = !entry.d && !entry.u;
     job.promise = (async () => {
       let lines = [];
       if (!entry.b) {
@@ -4860,7 +4968,7 @@ const createDirector = ({
         prepareNext();
         const applied = await applyWhenSafe(gen, target, decision, 'applied');
         if (applied && gen === generation && !target.userOverrodeMode) {
-          safeToast(`AI 导演：${nameOf(decision.mode)}${decision.reason ? `——${decision.reason}` : ''}`);
+          safeToast(`舞台总控：${nameOf(decision.mode)}${decision.reason ? `——${decision.reason}` : ''}`);
         }
       })
       .catch((error) => {
@@ -4873,6 +4981,27 @@ const createDirector = ({
   // ------------------------------------------------------------ event handlers
 
   const onSong = async (song) => {
+    const nextKey = songKeyOf(song);
+    const nextTa = songTitleArtistOf(song);
+    // [Defense A] Idempotent early return on duplicate `playback.songChanged` for the currently playing track
+    // (e.g. Folia 0.8.4 async coverUrl / album / stream metadata enrichment, or `t:*` -> `source:id` upgrade),
+    // while still allowing intentional replay when `pendingRecal` is set or host mode diverged externally.
+    if (song && current && isSameTrackIdentity({ key: current.key, ta: current.ta }, { key: nextKey, ta: nextTa })) {
+      const inFlight = Boolean(busy) || ['waiting-lyrics', 'briefing', 'deciding', 'waiting-gap', 'waiting-prepare', 'tuning'].includes(current.phase);
+      const targetMode = current.userMode ?? current.decision?.mode ?? null;
+      const alreadyShowingTarget = Boolean(targetMode && host.getMode() === targetMode);
+      if (!current.pendingRecal && (inFlight || alreadyShowingTarget)) {
+        current.song = song;
+        if (nextTa) current.ta = nextTa;
+        if (String(current.key).startsWith('t:') && nextKey && !nextKey.startsWith('t:')) {
+          current.key = nextKey;
+          probe.onSongChange(song);
+        }
+        emit();
+        return;
+      }
+    }
+
     if (settleTimer) settleSwitch(current).catch(() => {});
     decideAbort?.abort();
     manualTuneAbort?.abort();
@@ -4885,10 +5014,11 @@ const createDirector = ({
     const gen = generation;
 
     probe.onSongChange(song);
-    const key = songKeyOf(song);
+    const key = nextKey;
     current = song ? {
       song,
       key,
+      ta: nextTa,
       startedAt: performance.now(),
       phase: 'idle',
       message: '',
@@ -4898,6 +5028,7 @@ const createDirector = ({
       userOverrodeIntensity: false,
       audioFp: null,
       usedRealAudio: false,
+      pendingRecal: false,
       antiRepeatSwapped: false,
       priorRecent: [],
     } : null;
@@ -4912,13 +5043,26 @@ const createDirector = ({
     }
 
     recentModes = await store.getRecentModes();
-    current.priorRecent = [...recentModes];
+    if (typeof store.getLastRecentSong === 'function') {
+      lastRecentSong = await store.getLastRecentSong();
+    }
+    // [Defense B] Mathematical invariant: a song NEVER collides with itself (across duplicate events, single-track
+    // loop, mod reload, or Folia restart). If `recentModes[0]` belongs to this very track, exclude slot 0 from `priorRecent`.
+    const selfOwnsLatest = Boolean(
+      recentModes.length > 0
+      && lastRecentSong
+      && isSameTrackIdentity(lastRecentSong, { key, ta: nextTa }),
+    );
+    current.priorRecent = selfOwnsLatest ? recentModes.slice(1) : [...recentModes];
 
     if (next?.key === key && next.promise) {
       setPhase(current, 'waiting-prepare', '这首歌正在提前准备中，马上好');
       await next.promise;
       if (gen !== generation) return;
     }
+
+    const wasPrepared = Boolean(next?.key === key && next.phase === 'ready');
+    const wasFreshlyPrepared = Boolean(wasPrepared && next?.freshlyPrepared);
 
     const entry = await store.getSong(key);
     if (gen !== generation) return;
@@ -4938,13 +5082,20 @@ const createDirector = ({
       const liveModes = syncCatalogModes();
       const routed = routeRememberedSong(entry, liveModes, current.priorRecent);
       if (routed) {
+        // [Defense C] Freshly-prefetched unheard songs show `'applied'` on first play rather than `'remembered'`.
+        const donePhase = (wasFreshlyPrepared && !routed.swapped && routed.phase !== 'locked')
+          ? 'applied'
+          : routed.phase;
         current.decision = routed.plan;
-        current.decidedBy = routed.decidedBy;
+        current.decidedBy = donePhase === 'applied' ? 'ai' : routed.decidedBy;
         current.antiRepeatSwapped = routed.swapped;
         current.primaryMode = routed.primaryMode ?? routed.plan.mode;
-        current.prepared = next?.key === key && next.phase === 'ready';
+        current.prepared = wasPrepared;
         prepareNext();
-        await applyWhenSafe(gen, current, routed.plan, routed.phase);
+        const applied = await applyWhenSafe(gen, current, routed.plan, donePhase);
+        if (applied && donePhase === 'applied' && gen === generation && !current.userOverrodeMode) {
+          safeToast(`舞台总控：${nameOf(routed.plan.mode)}${routed.plan.reason ? `——${routed.plan.reason}` : ''}`);
+        }
         return;
       }
     }
@@ -5249,6 +5400,9 @@ const createDirector = ({
     start: async () => {
       totals = await store.getStats();
       recentModes = await store.getRecentModes();
+      if (typeof store.getLastRecentSong === 'function') {
+        lastRecentSong = await store.getLastRecentSong();
+      }
       await catalog.init();
       syncCatalogModes();
       const storedTaste = await store.getTaste();
@@ -5351,7 +5505,7 @@ return { createEvaluator };
 
 // ---- src/panel.mjs
 const __panel = (() => {
-// Player panel tab ("AI 导演") — v2.0.0 plain-language UI & Casting Room.
+// Player panel tab ("舞台总控") — v2.0.0 plain-language UI & Casting Room.
 //   - Zero-drop click architecture: completely eliminates `ctx.every(1000)` polling;
 //     driven by `director.onRender` + `computeRenderSignature` diffing + module-level
 //     shared light poller active only during transient phases + pointer-hold deferral
@@ -5903,7 +6057,7 @@ const mountPanel = (container, ctx, arg3, arg4 = null) => {
       guide.append(el('div', '第一次使用：'));
       const steps = el('ol');
       for (const step of [
-        '打开 设置 → 模组 → AI 歌词动画导演 Plus',
+        '打开 设置 → 模组 → 花笺出品 · AI 歌词舞台总控',
         '“服务商”选你在用的（任何兼容 OpenAI 接口的都行，列表里没有就选“自定义”填地址）',
         '填 API 密钥（本机的 Ollama、LM Studio 不用填）',
         '回到这里点“测试连接”，从列表里挑一个模型名填进设置',
@@ -6181,7 +6335,7 @@ return { computeRenderSignature, mountPanel };
 })();
 
 // ---- src/client.mjs (entry)
-// AI 歌词动画导演 Plus 2.0（听感双核版）— Folium 2 client entry point.
+// 花笺出品 · AI 歌词舞台总控 2.0（听感双核版）— Folium 2 client entry point.
 // Wires settings, live audio perception `stageLayers`, dual visualizer events,
 // player panel tab, and commands to the dual-core director.
 
@@ -6255,15 +6409,15 @@ const SETTINGS = [
 export default async function activate(folium) {
   if (!isHostSupported(folium)) {
     try {
-      folium.ui?.toast?.('AI 歌词动画导演 Plus 2.0 需要 Folia 0.8.0（Folium 2 / 1.8+）或更新版本', { type: 'error' });
+      folium.ui?.toast?.('花笺出品 · AI 歌词舞台总控 2.0 需要 Folia 0.8.0（Folium 2 / 1.8+）或更新版本', { type: 'error' });
     } catch {}
     return undefined;
   }
 
   const section = folium.registries.settingsSections.register({
     id: 'main',
-    label: T('AI 歌词动画导演 Plus', 'AI lyric director Plus'),
-    description: T('选服务商、填模型名和 API 密钥，然后在播放器面板「AI 导演」里点“测试连接”', 'Pick a provider, model and key, then "Test connection" in the panel'),
+    label: T('花笺出品 · AI 歌词舞台总控', 'Huajian · AI Lyric Stage Control'),
+    description: T('选服务商、填模型名和 API 密钥，然后在播放器面板「舞台总控」里点“测试连接”', 'Pick a provider, model and key, then "Test connection" in the Stage Control panel'),
     settings: SETTINGS,
   });
 
@@ -6331,7 +6485,7 @@ export default async function activate(folium) {
 
   folium.registries.playerPanelTabs.register({
     id: PANEL_ID,
-    label: T('AI 导演', 'AI director'),
+    label: T('舞台总控', 'Stage Control'),
     icon: 'sparkles',
     order: 600,
     mount: (container, ctx) => mountPanel(container, ctx, {
@@ -6346,16 +6500,16 @@ export default async function activate(folium) {
   const command = (id, zh, en, run, keywords = []) => folium.registries.commands.register({
     id,
     label: T(zh, en),
-    keywords: ['ai', '导演', 'director', ...keywords],
+    keywords: ['舞台总控', '舞台', '总控', '花笺', 'ai', '导演', 'stage', 'director', ...keywords],
     run,
   });
-  command('decide', 'AI 导演 Plus：为这首歌决策', 'AI director Plus: decide this song', () => director.decideNow());
-  command('lock', 'AI 导演 Plus：锁定 / 取消锁定这首歌的模式 📌', 'AI director Plus: lock / unlock this song 📌', () => director.toggleLockCurrent(), ['锁定', 'lock']);
-  command('like', 'AI 导演 Plus：这个模式合适 👍', 'AI director Plus: this fits 👍', () => director.feedback('up'), ['喜欢', '合适']);
-  command('dislike', 'AI 导演 Plus：不合适，换一个 👎', 'AI director Plus: does not fit, pick another 👎', () => director.feedback('down'), ['不喜欢', '换']);
-  command('redecide', 'AI 导演 Plus：重新挑选模式', 'AI director Plus: pick again', () => director.decideNow({ force: true }), ['重新']);
-  command('rebrief', 'AI 导演 Plus：重新理解整首歌', 'AI director Plus: re-analyse the song', () => director.decideNow({ force: true, rebrief: true }), ['重新', '分析']);
-  command('test', 'AI 导演 Plus：测试连接', 'AI director Plus: test connection', async () => {
+  command('decide', '舞台总控：为这首歌决策', 'Stage Control: decide this song', () => director.decideNow());
+  command('lock', '舞台总控：锁定 / 取消锁定这首歌的模式 📌', 'Stage Control: lock / unlock this song 📌', () => director.toggleLockCurrent(), ['锁定', 'lock']);
+  command('like', '舞台总控：这个模式合适 👍', 'Stage Control: this fits 👍', () => director.feedback('up'), ['喜欢', '合适']);
+  command('dislike', '舞台总控：不合适，换一个 👎', 'Stage Control: does not fit, pick another 👎', () => director.feedback('down'), ['不喜欢', '换']);
+  command('redecide', '舞台总控：重新挑选模式', 'Stage Control: pick again', () => director.decideNow({ force: true }), ['重新']);
+  command('rebrief', '舞台总控：重新理解整首歌', 'Stage Control: re-analyse the song', () => director.decideNow({ force: true, rebrief: true }), ['重新', '分析']);
+  command('test', '舞台总控：测试连接', 'Stage Control: test connection', async () => {
     const report = await director.testConnection();
     if (report.chatError) return `连接失败：${report.chatError}`;
     if (!report.chat) return report.modelsError ? `获取模型失败：${report.modelsError}` : `连接正常，可用模型 ${report.models?.length ?? 0} 个，请在设置里填模型名`;
@@ -6365,7 +6519,7 @@ export default async function activate(folium) {
   let evalCommand = null;
   const syncEvalCommand = () => {
     if (settings().devTools && !evalCommand) {
-      evalCommand = command('evaluate', 'AI 导演 Plus：运行评测集', 'AI director Plus: run the evaluation set', () => evaluator.evaluate(), ['评测', 'eval']);
+      evalCommand = command('evaluate', '舞台总控：运行评测集', 'Stage Control: run the evaluation set', () => evaluator.evaluate(), ['评测', 'eval']);
     } else if (!settings().devTools && evalCommand) {
       evalCommand.unregister();
       evalCommand = null;
@@ -6373,8 +6527,8 @@ export default async function activate(folium) {
   };
   syncEvalCommand();
 
-  command('restore', 'AI 导演 Plus：恢复原来的设置', 'AI director Plus: restore my settings', () => director.restoreSnapshot(), ['恢复', '还原']);
-  command('open', 'AI 导演 Plus：打开面板', 'AI director Plus: open panel', () => {
+  command('restore', '舞台总控：恢复原来的设置', 'Stage Control: restore my settings', () => director.restoreSnapshot(), ['恢复', '还原']);
+  command('open', '舞台总控：打开面板', 'Stage Control: open panel', () => {
     folium.ui.openPlayerPanel(PANEL_ID);
     return '已打开';
   }, ['面板']);

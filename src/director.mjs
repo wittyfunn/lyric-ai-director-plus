@@ -11,7 +11,7 @@
 //   - Dual-layer audio perception (`folium.analysis` + `stageLayers` probe + post-listen `recal`).
 //   - Silent background batch recognition of unknown third-party mods (`describeMods`).
 
-import { buildSongContext, cleanLines, songKeyOf } from './song-context.mjs';
+import { buildSongContext, cleanLines, songKeyOf, songTitleArtistOf, isSameTrackIdentity } from './song-context.mjs';
 import { buildBriefMessages, parseBrief, buildDecideMessages, parseDecision, buildManualTuneMessages } from './prompts.mjs';
 import { rankModes, inferSongAxes, pickTopCandidates } from './ranker.mjs';
 import { sanitizeParams, sanitizeEffects } from './params.mjs';
@@ -91,6 +91,7 @@ export const createDirector = ({
   let lastTheme = { theme: null, at: 0 };
   let totals = { calls: 0, input: 0, output: 0, cached: 0, cost: 0 };
   let recentModes = [];
+  let lastRecentSong = null;
   let taste = emptyTaste();
   let settleTimer = null;
   let prepareTimer = null;
@@ -156,6 +157,7 @@ export const createDirector = ({
           const alreadyCalibrated = current?.key === songKey && current?.usedRealAudio;
           if (!alreadyCalibrated && shouldFlagRecalibrate(activeBrief, activeDecision, fp)) {
             await store.setRecalibrate(songKey, true);
+            if (current?.key === songKey) current.pendingRecal = true;
           }
         }
         if (current?.key === songKey) {
@@ -176,15 +178,19 @@ export const createDirector = ({
   const pureMusicDetector = () => (typeof folium?.lyrics?.isPureMusicText === 'function' ? (t) => folium.lyrics.isPureMusicText(t) : null);
   const beatFxOn = () => settings().beatFx !== false && ['on', 'cached'].includes(host.beatMode());
 
-  // [P1-5] Single-slot per-song recentModes update based on `target.priorRecent`
+  // [P1-5 + Defense B] Single-slot per-song recentModes update bound to `lastRecentSong` owner identity
   const recordSongRecentMode = async (target, modeId) => {
     if (!modeId) return;
     const base = Array.isArray(target?.priorRecent) ? target.priorRecent : recentModes;
     const nextRecent = [modeId, ...base.filter((id) => id !== modeId)].slice(0, 4);
+    const owner = target?.key
+      ? { key: target.key, ta: target.ta || songTitleArtistOf(target.song) }
+      : undefined;
+    if (owner) lastRecentSong = owner;
     if (typeof store.setRecentModes === 'function') {
-      recentModes = await store.setRecentModes(nextRecent).catch(() => nextRecent);
+      recentModes = await store.setRecentModes(nextRecent, owner).catch(() => nextRecent);
     } else {
-      recentModes = await store.pushRecentMode(modeId).catch(() => nextRecent);
+      recentModes = await store.pushRecentMode(modeId, owner).catch(() => nextRecent);
     }
   };
 
@@ -211,10 +217,10 @@ export const createDirector = ({
   const endpoint = async () => {
     const values = settings();
     const baseUrl = baseUrlFor(values);
-    if (!baseUrl) throw Object.assign(new Error('还没有选择服务商（设置 → 模组 → AI 歌词动画导演 Plus）'), { code: 'no-config' });
+    if (!baseUrl) throw Object.assign(new Error('还没有选择服务商（设置 → 模组 → 花笺出品 · AI 歌词舞台总控）'), { code: 'no-config' });
     if (!values.model) throw Object.assign(new Error('还没有填写模型名（可以先点“测试连接”看看有哪些）'), { code: 'no-config' });
     const apiKey = (await folium.secrets.get('apiKey')) ?? '';
-    if (!apiKey && !isLocalUrl(baseUrl)) throw Object.assign(new Error('还没有填写 API 密钥（设置 → 模组 → AI 歌词动画导演 Plus）'), { code: 'no-key' });
+    if (!apiKey && !isLocalUrl(baseUrl)) throw Object.assign(new Error('还没有填写 API 密钥（设置 → 模组 → 花笺出品 · AI 歌词舞台总控）'), { code: 'no-key' });
     const method = thinkingMethodFor({ method: values.thinking, provider: values.provider, url: baseUrl });
     const compatKey = `compat:${baseUrl}|${values.model}`;
     return {
@@ -870,6 +876,7 @@ export const createDirector = ({
       message: '',
       usage: { calls: 0, input: 0, output: 0, cached: 0, cost: 0 },
       promise: null,
+      freshlyPrepared: false,
     };
     next = job;
     const entry = (await store.getSong(key)) ?? {};
@@ -880,6 +887,7 @@ export const createDirector = ({
       return;
     }
 
+    job.freshlyPrepared = !entry.d && !entry.u;
     job.promise = (async () => {
       let lines = [];
       if (!entry.b) {
@@ -968,7 +976,7 @@ export const createDirector = ({
         prepareNext();
         const applied = await applyWhenSafe(gen, target, decision, 'applied');
         if (applied && gen === generation && !target.userOverrodeMode) {
-          safeToast(`AI 导演：${nameOf(decision.mode)}${decision.reason ? `——${decision.reason}` : ''}`);
+          safeToast(`舞台总控：${nameOf(decision.mode)}${decision.reason ? `——${decision.reason}` : ''}`);
         }
       })
       .catch((error) => {
@@ -981,6 +989,27 @@ export const createDirector = ({
   // ------------------------------------------------------------ event handlers
 
   const onSong = async (song) => {
+    const nextKey = songKeyOf(song);
+    const nextTa = songTitleArtistOf(song);
+    // [Defense A] Idempotent early return on duplicate `playback.songChanged` for the currently playing track
+    // (e.g. Folia 0.8.4 async coverUrl / album / stream metadata enrichment, or `t:*` -> `source:id` upgrade),
+    // while still allowing intentional replay when `pendingRecal` is set or host mode diverged externally.
+    if (song && current && isSameTrackIdentity({ key: current.key, ta: current.ta }, { key: nextKey, ta: nextTa })) {
+      const inFlight = Boolean(busy) || ['waiting-lyrics', 'briefing', 'deciding', 'waiting-gap', 'waiting-prepare', 'tuning'].includes(current.phase);
+      const targetMode = current.userMode ?? current.decision?.mode ?? null;
+      const alreadyShowingTarget = Boolean(targetMode && host.getMode() === targetMode);
+      if (!current.pendingRecal && (inFlight || alreadyShowingTarget)) {
+        current.song = song;
+        if (nextTa) current.ta = nextTa;
+        if (String(current.key).startsWith('t:') && nextKey && !nextKey.startsWith('t:')) {
+          current.key = nextKey;
+          probe.onSongChange(song);
+        }
+        emit();
+        return;
+      }
+    }
+
     if (settleTimer) settleSwitch(current).catch(() => {});
     decideAbort?.abort();
     manualTuneAbort?.abort();
@@ -993,10 +1022,11 @@ export const createDirector = ({
     const gen = generation;
 
     probe.onSongChange(song);
-    const key = songKeyOf(song);
+    const key = nextKey;
     current = song ? {
       song,
       key,
+      ta: nextTa,
       startedAt: performance.now(),
       phase: 'idle',
       message: '',
@@ -1006,6 +1036,7 @@ export const createDirector = ({
       userOverrodeIntensity: false,
       audioFp: null,
       usedRealAudio: false,
+      pendingRecal: false,
       antiRepeatSwapped: false,
       priorRecent: [],
     } : null;
@@ -1020,13 +1051,26 @@ export const createDirector = ({
     }
 
     recentModes = await store.getRecentModes();
-    current.priorRecent = [...recentModes];
+    if (typeof store.getLastRecentSong === 'function') {
+      lastRecentSong = await store.getLastRecentSong();
+    }
+    // [Defense B] Mathematical invariant: a song NEVER collides with itself (across duplicate events, single-track
+    // loop, mod reload, or Folia restart). If `recentModes[0]` belongs to this very track, exclude slot 0 from `priorRecent`.
+    const selfOwnsLatest = Boolean(
+      recentModes.length > 0
+      && lastRecentSong
+      && isSameTrackIdentity(lastRecentSong, { key, ta: nextTa }),
+    );
+    current.priorRecent = selfOwnsLatest ? recentModes.slice(1) : [...recentModes];
 
     if (next?.key === key && next.promise) {
       setPhase(current, 'waiting-prepare', '这首歌正在提前准备中，马上好');
       await next.promise;
       if (gen !== generation) return;
     }
+
+    const wasPrepared = Boolean(next?.key === key && next.phase === 'ready');
+    const wasFreshlyPrepared = Boolean(wasPrepared && next?.freshlyPrepared);
 
     const entry = await store.getSong(key);
     if (gen !== generation) return;
@@ -1046,13 +1090,20 @@ export const createDirector = ({
       const liveModes = syncCatalogModes();
       const routed = routeRememberedSong(entry, liveModes, current.priorRecent);
       if (routed) {
+        // [Defense C] Freshly-prefetched unheard songs show `'applied'` on first play rather than `'remembered'`.
+        const donePhase = (wasFreshlyPrepared && !routed.swapped && routed.phase !== 'locked')
+          ? 'applied'
+          : routed.phase;
         current.decision = routed.plan;
-        current.decidedBy = routed.decidedBy;
+        current.decidedBy = donePhase === 'applied' ? 'ai' : routed.decidedBy;
         current.antiRepeatSwapped = routed.swapped;
         current.primaryMode = routed.primaryMode ?? routed.plan.mode;
-        current.prepared = next?.key === key && next.phase === 'ready';
+        current.prepared = wasPrepared;
         prepareNext();
-        await applyWhenSafe(gen, current, routed.plan, routed.phase);
+        const applied = await applyWhenSafe(gen, current, routed.plan, donePhase);
+        if (applied && donePhase === 'applied' && gen === generation && !current.userOverrodeMode) {
+          safeToast(`舞台总控：${nameOf(routed.plan.mode)}${routed.plan.reason ? `——${routed.plan.reason}` : ''}`);
+        }
         return;
       }
     }
@@ -1357,6 +1408,9 @@ export const createDirector = ({
     start: async () => {
       totals = await store.getStats();
       recentModes = await store.getRecentModes();
+      if (typeof store.getLastRecentSong === 'function') {
+        lastRecentSong = await store.getLastRecentSong();
+      }
       await catalog.init();
       syncCatalogModes();
       const storedTaste = await store.getTaste();

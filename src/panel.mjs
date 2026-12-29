@@ -1,4 +1,4 @@
-// Player panel tab ("AI 导演") — v2.0.0 plain-language UI & Casting Room.
+// Player panel tab ("舞台总控") — v2.0.0 plain-language UI & Casting Room.
 //   - Zero-drop click architecture: completely eliminates `ctx.every(1000)` polling;
 //     driven by `director.onRender` + `computeRenderSignature` diffing + module-level
 //     shared light poller active only during transient phases + pointer-hold deferral
@@ -550,7 +550,7 @@ export const mountPanel = (container, ctx, arg3, arg4 = null) => {
       guide.append(el('div', '第一次使用：'));
       const steps = el('ol');
       for (const step of [
-        '打开 设置 → 模组 → AI 歌词动画导演 Plus',
+        '打开 设置 → 模组 → 花笺出品 · AI 歌词舞台总控',
         '“服务商”选你在用的（任何兼容 OpenAI 接口的都行，列表里没有就选“自定义”填地址）',
         '填 API 密钥（本机的 Ollama、LM Studio 不用填）',
         '回到这里点“测试连接”，从列表里挑一个模型名填进设置',

@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<title>AI 歌词动画导演 Plus 2.0 — Folium 2.1 E2E Harness</title>
+<title>花笺出品 · AI 歌词舞台总控 2.0 — Folium 2.1 E2E Harness</title>
 <style>
   body { margin: 0; display: flex; font-family: system-ui, -apple-system, sans-serif; background: #171922; color: #ececf2; }
   #log { flex: 1; font: 12px/1.5 ui-monospace, monospace; white-space: pre-wrap; padding: 12px; opacity: 0.88; overflow: auto; }
@@ -324,8 +324,13 @@ const waitFor = async (fn, ms = 4000) => {
 // Mount bundled 2.0 mod + panel + stageLayer
 const mod = await import('../lyric-ai-director-plus/client.mjs');
 const dispose = await mod.default(folium);
-check('Folium 2.1 激活：成功注册设置、面板与 stageLayers 音频探针',
-  typeof dispose === 'function' && registered.playerPanelTabs?.length === 1 && registered.stageLayers?.length === 1);
+check('Folium 2.1 激活：成功注册「舞台总控」页签、设置、快捷命令与 stageLayers 音频探针',
+  typeof dispose === 'function'
+  && registered.playerPanelTabs?.length === 1
+  && registered.playerPanelTabs[0].label?.['zh-CN'] === '舞台总控'
+  && registered.playerPanelTabs[0].label?.en === 'Stage Control'
+  && registered.commands?.some((c) => c.label?.['zh-CN']?.startsWith('舞台总控：'))
+  && registered.stageLayers?.length === 1);
 
 let panelEveryCount = 0;
 registered.playerPanelTabs[0].mount(document.getElementById('panel'), {
@@ -378,6 +383,15 @@ check('分部鼓点 parts：精确写入 rain/bus 并剔除非法 part',
   && state.smartBeat.effects['nebbia.drizzleRide'].parts.bus === 0.6
   && !('bogusPart' in state.smartBeat.effects['nebbia.drizzleRide'].parts),
   JSON.stringify(state.smartBeat.effects['nebbia.drizzleRide']));
+
+// 1b. Folia 0.8.4 duplicate playback.songChanged on metadata enrichment (same song) -> must NEVER self-collide!
+const song1Enriched = { ...song1, coverUrl: 'https://example.com/r1.jpg' };
+play.song = song1Enriched;
+emit('playback.songChanged', { song: song1Enriched });
+await sleep(60);
+check('同曲二次 songChanged 防自撞：封面补全重复派发事件时保持 nebbia，recentModes 仅占 1 槽',
+  state.visualizerMode === 'nebbia'
+  && JSON.stringify(JSON.parse(storage.get('recentModes') ?? '[]')) === JSON.stringify(['nebbia']));
 
 // 2. Anti-repeat across 3 consecutive similar remembered songs (never stays on same mode!)
 const song2 = { id: '2', source: 'netease', title: '雨窗第二首', artist: '歌手B', album: null, ref: 'r2' };
@@ -451,10 +465,10 @@ decisionReply = { mode: 'nebbia', altMode: 'miro', animationIntensity: 'calm', r
 const song5 = { id: '5', source: 'netease', title: '丧词炸曲冷门歌', artist: '独立乐队', album: null, ref: 'r5' };
 startSong(song5);
 await waitFor(() => state.visualizerMode === 'nebbia');
-// Feed 46s of high-energy live audio frames into registered stageLayers probe!
+// Feed 46s of high-energy live audio frames into registered stageLayers probe (with Folia 0.8.4 `id: null` stage song)!
 let stageFrameCb = null;
 registered.stageLayers[0].mount({ style: {} }, {
-  song: song5,
+  song: { id: null, title: song5.title, artist: song5.artist, album: null },
   lines: currentLines,
   isPreview: false,
   staticMode: false,
@@ -471,8 +485,10 @@ for (let t = 0; t <= 46000; t += 100) {
   }
 }
 await waitFor(() => JSON.parse(storage.get('song:netease:5') ?? '{}').recal === 1, 1500);
-check('听后自动标记校准：实测高能音频与静态简报矛盾时不打断当前播放，落盘指纹并标记 recal=1',
-  state.visualizerMode === 'nebbia' && JSON.parse(storage.get('song:netease:5')).a?.ph === 'd');
+check('听后自动标记校准（含 stageLayers id:null 保护）：指纹精准写入 song:netease:5 主记录，零 song:t:* 孤儿键',
+  state.visualizerMode === 'nebbia'
+  && JSON.parse(storage.get('song:netease:5')).a?.ph === 'd'
+  && [...storage.keys()].every((k) => !k.startsWith('song:t:')));
 
 // Next play of song5 -> skips Step 1, runs Step 2 with real audio -> switches to dynamic mode!
 decisionReply = { mode: 'sonnet', altMode: 'metaphor', animationIntensity: 'chaotic', reason: '按实测高能鼓点校准为商籁', confidence: 0.92 };

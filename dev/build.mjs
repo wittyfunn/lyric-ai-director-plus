@@ -76,7 +76,7 @@ const unused = fs.readdirSync(srcDir).filter((file) => file.endsWith('.mjs') && 
 if (unused.length > 0) console.warn(`not reachable from client.mjs (left out): ${unused.join(', ')}`);
 
 const parts = [
-  `// AI 歌词动画导演 Plus ${manifest.version}${DEV ? ' (developer build)' : ''} — built from src/ by dev/build.mjs; edit src/, not this file.`,
+  `// ${manifest.name} ${manifest.version}${DEV ? ' (developer build)' : ''} — built from src/ by dev/build.mjs; edit src/, not this file.`,
   '// Source modules are kept in separate scopes below, in dependency order.',
   '',
 ];
