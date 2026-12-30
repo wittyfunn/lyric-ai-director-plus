@@ -52,7 +52,10 @@ export const isStrictLoopbackHost = (hostname) => {
   return bare === 'localhost' || bare === '127.0.0.1' || bare === '::1';
 };
 
-const EXPLICIT_SCHEME_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*):/;
+const SCHEME_SLASH_SLASH_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//;
+const KNOWN_SCHEME_NO_SLASH_RE = /^(?:https?|ftp|file|ws|wss|data|javascript|blob|mailto):/i;
+const NON_PORT_COLON_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:(?!\d+(?:[/?#]|$))/;
+const BARE_LOOPBACK_NO_SCHEME_RE = /^(?:localhost|127\.0\.0\.1|\[::1\]|::1)(?::\d+)?(?:[/?#]|$)/i;
 const LITERAL_LOOPBACK_AUTHORITY_RE = /^(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i;
 
 /**
@@ -73,7 +76,7 @@ export const normalizeServiceEndpoint = (rawBase) => {
       reason: '还没有选择服务商或填写接口地址（设置 → 模组 → 花笺出品 · AI 歌词舞台总控）',
     };
   }
-  if (raw.startsWith('//')) {
+  if (raw.startsWith('//') || raw.includes('\\')) {
     return {
       ok: false,
       code: 'invalid-url',
@@ -82,7 +85,7 @@ export const normalizeServiceEndpoint = (rawBase) => {
   }
 
   let candidate = raw;
-  const schemeMatch = EXPLICIT_SCHEME_RE.exec(raw);
+  const schemeMatch = SCHEME_SLASH_SLASH_RE.exec(raw);
   if (schemeMatch) {
     const scheme = schemeMatch[1].toLowerCase();
     if (scheme !== 'https' && scheme !== 'http') {
@@ -92,13 +95,31 @@ export const normalizeServiceEndpoint = (rawBase) => {
         reason: '安全限制：仅允许 HTTPS 或本机回环 HTTP（localhost / 127.0.0.1 / [::1]）',
       };
     }
-    if (!/^https?:\/\//i.test(raw)) {
+  } else if (KNOWN_SCHEME_NO_SLASH_RE.test(raw)) {
+    if (/^https?:/i.test(raw)) {
       return {
         ok: false,
         code: 'invalid-url',
         reason: '接口地址格式有误：协议后缺少 //',
       };
     }
+    return {
+      ok: false,
+      code: 'insecure-url',
+      reason: '安全限制：仅允许 HTTPS 或本机回环 HTTP（localhost / 127.0.0.1 / [::1]）',
+    };
+  } else if (NON_PORT_COLON_RE.test(raw)) {
+    return {
+      ok: false,
+      code: 'invalid-url',
+      reason: '接口地址格式有误：请检查协议头或端口号',
+    };
+  } else if (BARE_LOOPBACK_NO_SCHEME_RE.test(raw)) {
+    return {
+      ok: false,
+      code: 'invalid-url',
+      reason: '本机服务地址请显式填写 http:// 或 https://（例如 http://127.0.0.1:11434/v1）',
+    };
   } else {
     candidate = `https://${raw}`;
   }

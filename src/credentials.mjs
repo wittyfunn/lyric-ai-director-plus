@@ -19,6 +19,9 @@ import { normalizeServiceEndpoint } from './providers.mjs';
 
 const VAULT_PREFIX = '\u0000stage-control-keys-v1:';
 const AUTH_STORE_KEY = 'endpointAuth';
+const MAX_VAULT_ENDPOINTS = 32;
+const MAX_SECRET_UTF8_BYTES = 8000;
+const utf8Encoder = new TextEncoder();
 
 /** Non-reversible 64-bit dual-FNV1a tag for matching bound secret state without storing secrets in `mod-data.json`. */
 const keyFingerprint = (secret) => {
@@ -59,7 +62,8 @@ const parseRawSecretSlot = (raw) => {
 
 export const createCredentialManager = ({ folium, store }) => {
   let initPromise = null;
-  let selfWriteDepth = 0;
+  let lastSelfWrittenRaw = undefined;
+  let pendingNullEchoes = 0;
   let memVault = { keys: {}, legacy: null };
   let cachedStatus = {
     status: 'no-config',
@@ -86,26 +90,70 @@ export const createCredentialManager = ({ folium, store }) => {
     return clean;
   };
 
-  const writeVaultToSecrets = async (vault) => {
-    const cleanKeys = {};
+  const encodeVault = (keysObj, legacyVal) => `${VAULT_PREFIX}${JSON.stringify({ keys: keysObj, legacy: legacyVal })}`;
+
+  const writeVaultToSecrets = async (vault, { ledger = null, protectEndpointKey = null } = {}) => {
+    const rawKeys = {};
     for (const [ep, val] of Object.entries(vault?.keys ?? {})) {
-      if (typeof ep === 'string' && ep && typeof val === 'string' && val) cleanKeys[ep] = val;
+      if (typeof ep === 'string' && ep && typeof val === 'string' && val) rawKeys[ep] = val;
     }
     const cleanLegacy = typeof vault?.legacy === 'string' && vault.legacy ? vault.legacy : null;
+
+    // [P2-1] LRU cap (max 32 endpoints) & <8000 UTF-8 bytes safety limit (`modSecrets.cjs` max 8192B),
+    // always protecting `protectEndpointKey` from eviction.
+    const activeLedger = ledger ?? (await loadAuthLedger()) ?? { v: 1, bound: {} };
+    const sortedEps = Object.keys(rawKeys).sort((a, b) => {
+      if (a === protectEndpointKey) return -1;
+      if (b === protectEndpointKey) return 1;
+      const atA = Number(activeLedger.bound?.[a]?.at) || 0;
+      const atB = Number(activeLedger.bound?.[b]?.at) || 0;
+      return atB - atA;
+    });
+
+    const cleanKeys = {};
+    const evictedEps = [];
+    for (let i = 0; i < sortedEps.length; i += 1) {
+      const ep = sortedEps[i];
+      if (i < MAX_VAULT_ENDPOINTS) cleanKeys[ep] = rawKeys[ep];
+      else evictedEps.push(ep);
+    }
+
+    const keptOrder = sortedEps.slice(0, Math.min(sortedEps.length, MAX_VAULT_ENDPOINTS));
+    while (
+      keptOrder.length > 1
+      && utf8Encoder.encode(encodeVault(cleanKeys, cleanLegacy)).length > MAX_SECRET_UTF8_BYTES
+    ) {
+      const dropIdx = keptOrder[keptOrder.length - 1] === protectEndpointKey ? keptOrder.length - 2 : keptOrder.length - 1;
+      if (dropIdx < 0) break;
+      const [dropped] = keptOrder.splice(dropIdx, 1);
+      delete cleanKeys[dropped];
+      evictedEps.push(dropped);
+    }
+
+    const isEmpty = Object.keys(cleanKeys).length === 0 && !cleanLegacy;
+    const targetRaw = isEmpty ? null : encodeVault(cleanKeys, cleanLegacy);
+    if (targetRaw !== null && utf8Encoder.encode(targetRaw).length > MAX_SECRET_UTF8_BYTES) {
+      throw new Error('密钥内容过长（超过宿主 8 KB 加密上限），请检查是否误粘贴了多余内容');
+    }
+
     memVault = { keys: cleanKeys, legacy: cleanLegacy };
 
-    if (typeof folium?.secrets?.set === 'function') {
-      selfWriteDepth += 1;
-      try {
-        if (Object.keys(cleanKeys).length === 0 && !cleanLegacy) {
-          await folium.secrets.set('apiKey', null);
-        } else {
-          const encoded = `${VAULT_PREFIX}${JSON.stringify({ keys: cleanKeys, legacy: cleanLegacy })}`;
-          await folium.secrets.set('apiKey', encoded);
+    if (evictedEps.length > 0 && activeLedger.bound) {
+      let ledgerDirty = false;
+      for (const ep of evictedEps) {
+        if (activeLedger.bound[ep]?.mode === 'key') {
+          delete activeLedger.bound[ep];
+          ledgerDirty = true;
         }
-      } finally {
-        selfWriteDepth -= 1;
       }
+      if (ledgerDirty) await saveAuthLedger(activeLedger);
+    }
+
+    if (typeof folium?.secrets?.set === 'function') {
+      lastSelfWrittenRaw = targetRaw;
+      if (targetRaw === null) pendingNullEchoes += 1;
+      else pendingNullEchoes = 0;
+      await folium.secrets.set('apiKey', targetRaw);
     }
   };
 
@@ -118,7 +166,26 @@ export const createCredentialManager = ({ folium, store }) => {
 
         if (parsed.isVault) {
           memVault = { keys: parsed.keys, legacy: parsed.legacy };
-          if (!ledger) await saveAuthLedger({ v: 1, bound: {} });
+          lastSelfWrittenRaw = raw;
+          // [P2-1] Self-heal missing/desynced `endpointAuth` in `mod-data.json` from encrypted `parsed.keys`
+          // (never auto-binding `parsed.legacy`!).
+          const healedBound = { ...(ledger?.bound ?? {}) };
+          let healed = !ledger;
+          const now = Date.now();
+          for (const [ep, val] of Object.entries(parsed.keys)) {
+            const fp = keyFingerprint(val);
+            if (!healedBound[ep] || healedBound[ep].mode !== 'key' || healedBound[ep].fp !== fp) {
+              healedBound[ep] = { mode: 'key', fp, at: Number(healedBound[ep]?.at) || now };
+              healed = true;
+            }
+          }
+          for (const [ep, meta] of Object.entries(healedBound)) {
+            if (meta?.mode === 'key' && !parsed.keys[ep]) {
+              delete healedBound[ep];
+              healed = true;
+            }
+          }
+          if (healed) await saveAuthLedger({ v: 1, bound: healedBound });
           return;
         }
 
@@ -132,14 +199,15 @@ export const createCredentialManager = ({ folium, store }) => {
             const keys = {};
             for (const ep of matchedEndpoints) keys[ep] = parsed.raw;
             memVault = { keys, legacy: null };
-            await writeVaultToSecrets(memVault);
+            await writeVaultToSecrets(memVault, { ledger });
             return;
           }
 
           // Unbound pre-existing key (v1.1.0 / v2.0.0 upgrade): quarantine in `legacy`, NEVER auto-bind!
+          const initLedger = ledger ?? { v: 1, bound: {} };
           memVault = { keys: {}, legacy: parsed.raw };
-          await saveAuthLedger(ledger ?? { v: 1, bound: {} });
-          await writeVaultToSecrets(memVault);
+          await saveAuthLedger(initLedger);
+          await writeVaultToSecrets(memVault, { ledger: initLedger });
           return;
         }
 
@@ -211,7 +279,7 @@ export const createCredentialManager = ({ folium, store }) => {
 
     // 2) Strict loopback local service (`localhost` / `127.0.0.1` / `[::1]`)
     if (norm.isLoopback) {
-      const autoKeylessAllowed = record?.mode === 'none' || (!hasLegacyKey && !hasOtherKeys);
+      const autoKeylessAllowed = record?.mode === 'none' || (!record && !hasLegacyKey && !hasOtherKeys);
       if (autoKeylessAllowed) {
         const info = {
           ok: true,
@@ -324,12 +392,25 @@ export const createCredentialManager = ({ folium, store }) => {
 
   /** Handles external user edits to `{ key: 'apiKey', type: 'secret' }` in Folia Settings. */
   const onExternalSecretChanged = async (rawBaseUrl) => {
-    if (selfWriteDepth > 0) return false;
     await init();
     const raw = (await folium?.secrets?.get?.('apiKey')) ?? null;
+    // [P1-2] Content-snapshot echo deduplication across Electron dual-channel async IPC
+    if (raw === lastSelfWrittenRaw) {
+      if (raw === null) {
+        if (pendingNullEchoes > 0) {
+          pendingNullEchoes -= 1;
+          return false;
+        }
+      } else {
+        return false;
+      }
+    }
+    pendingNullEchoes = 0;
+
     const parsed = parseRawSecretSlot(raw);
     if (parsed.isVault) {
       memVault = { keys: parsed.keys, legacy: parsed.legacy };
+      lastSelfWrittenRaw = raw;
       await inspectEndpoint(rawBaseUrl);
       return true;
     }
@@ -337,18 +418,18 @@ export const createCredentialManager = ({ folium, store }) => {
     const ledger = (await loadAuthLedger()) ?? { v: 1, bound: {} };
     const norm = normalizeServiceEndpoint(rawBaseUrl);
 
+    // [P1-1] Native Folia Settings "清除" button clears the entire single secret slot without writing residual envelope back!
     if (!parsed.raw) {
-      memVault.legacy = null;
-      if (norm.ok) {
-        delete memVault.keys[norm.endpointKey];
-        if (norm.isLoopback) {
-          ledger.bound[norm.endpointKey] = { mode: 'none', at: Date.now() };
-        } else {
-          delete ledger.bound[norm.endpointKey];
-        }
+      memVault = { keys: {}, legacy: null };
+      for (const [ep, meta] of Object.entries(ledger.bound ?? {})) {
+        if (meta?.mode === 'key') delete ledger.bound[ep];
       }
       await saveAuthLedger(ledger);
-      await writeVaultToSecrets(memVault);
+      if (raw !== null) {
+        await writeVaultToSecrets(memVault, { ledger });
+      } else {
+        lastSelfWrittenRaw = null;
+      }
       await inspectEndpoint(rawBaseUrl);
       return true;
     }
@@ -357,11 +438,23 @@ export const createCredentialManager = ({ folium, store }) => {
       memVault.keys[norm.endpointKey] = parsed.raw;
       memVault.legacy = null;
       ledger.bound[norm.endpointKey] = { mode: 'key', fp: keyFingerprint(parsed.raw), at: Date.now() };
-    } else {
-      memVault.legacy = parsed.raw;
+      await saveAuthLedger(ledger);
+      await writeVaultToSecrets(memVault, { ledger, protectEndpointKey: norm.endpointKey });
+      await inspectEndpoint(rawBaseUrl);
+      return true;
     }
-    await saveAuthLedger(ledger);
-    await writeVaultToSecrets(memVault);
+
+    if (norm.code === 'no-config') {
+      memVault.legacy = parsed.raw;
+      await saveAuthLedger(ledger);
+      await writeVaultToSecrets(memVault, { ledger });
+      await inspectEndpoint(rawBaseUrl);
+      return true;
+    }
+
+    // [P1-1] Reject absorbing secrets under `insecure-url` or `invalid-url`:
+    // never pollute `vault.legacy`, and restore the secret slot to the prior clean `memVault`!
+    await writeVaultToSecrets(memVault, { ledger });
     await inspectEndpoint(rawBaseUrl);
     return true;
   };
@@ -377,7 +470,7 @@ export const createCredentialManager = ({ folium, store }) => {
     memVault.legacy = null;
     ledger.bound[norm.endpointKey] = { mode: 'key', fp: keyFingerprint(trimmed), at: Date.now() };
     await saveAuthLedger(ledger);
-    await writeVaultToSecrets(memVault);
+    await writeVaultToSecrets(memVault, { ledger, protectEndpointKey: norm.endpointKey });
     return inspectEndpoint(rawBaseUrl);
   };
 
@@ -392,7 +485,7 @@ export const createCredentialManager = ({ folium, store }) => {
     memVault.legacy = null;
     ledger.bound[norm.endpointKey] = { mode: 'key', fp: keyFingerprint(candidate), at: Date.now() };
     await saveAuthLedger(ledger);
-    await writeVaultToSecrets(memVault);
+    await writeVaultToSecrets(memVault, { ledger, protectEndpointKey: norm.endpointKey });
     return inspectEndpoint(rawBaseUrl);
   };
 
@@ -405,14 +498,20 @@ export const createCredentialManager = ({ folium, store }) => {
     delete memVault.keys[norm.endpointKey];
     ledger.bound[norm.endpointKey] = { mode: 'none', at: Date.now() };
     await saveAuthLedger(ledger);
-    await writeVaultToSecrets(memVault);
+    await writeVaultToSecrets(memVault, { ledger });
     return inspectEndpoint(rawBaseUrl);
   };
 
   const clearUnboundKey = async (rawBaseUrl) => {
     await init();
     memVault.legacy = null;
-    await writeVaultToSecrets(memVault);
+    const norm = normalizeServiceEndpoint(rawBaseUrl);
+    const ledger = (await loadAuthLedger()) ?? { v: 1, bound: {} };
+    if (norm.ok && norm.isLoopback && !ledger.bound?.[norm.endpointKey]) {
+      ledger.bound[norm.endpointKey] = { mode: 'pending', at: Date.now() };
+      await saveAuthLedger(ledger);
+    }
+    await writeVaultToSecrets(memVault, { ledger });
     return inspectEndpoint(rawBaseUrl);
   };
 

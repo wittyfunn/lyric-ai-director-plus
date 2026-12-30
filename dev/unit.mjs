@@ -18,6 +18,7 @@ import fs from 'node:fs';
 import { addFeedback, briefPrint, similarity, tasteBias, similarExamples, tasteSummary, describeItem, emptyTaste, TASTE_MAX } from '../src/taste.mjs';
 import { chatJson, listModels, usageOf } from '../src/llm.mjs';
 import { endpointUrl, thinkingMethodFor, baseUrlFor, isLocalUrl, normalizeServiceEndpoint, THINKING_OFF, PROVIDERS } from '../src/providers.mjs';
+import { createCredentialManager } from '../src/credentials.mjs';
 
 let passed = 0;
 const pending = [];
@@ -2603,6 +2604,371 @@ test('v2.0.1 Security Review (#495): strict HTTPS/loopback URL whitelist, per-en
   unmountP();
   unsubSecret();
   dir.stop();
+});
+
+test('v2.0.1 Round-2 Blind Review Regressions: P1-1..P1-4 & P2-1..P2-2', async () => {
+  // 1) [P1-3] Scheme-less remote host:port auto-prepends https://; scheme-less loopback explicitly requires http:// or https://
+  const remoteHostPort = normalizeServiceEndpoint('my-proxy.example.com:8443/v1');
+  assert.equal(remoteHostPort.ok, true, 'scheme-less remote host:port/path must auto-prepend https://');
+  assert.equal(remoteHostPort.endpointKey, 'https://my-proxy.example.com:8443/v1');
+
+  for (const bareLoopback of ['127.0.0.1:11434/v1', 'localhost:11434/v1', '[::1]:11434/v1', 'localhost']) {
+    const res = normalizeServiceEndpoint(bareLoopback);
+    assert.equal(res.ok, false, `bare loopback without scheme must be rejected with guidance: ${bareLoopback}`);
+    assert.equal(res.code, 'invalid-url');
+    assert.match(res.reason, /http:\/\/|https:\/\//);
+  }
+  assert.equal(normalizeServiceEndpoint('ftp://api.openai.com/v1').code, 'insecure-url');
+  assert.equal(normalizeServiceEndpoint('javascript:alert(1)').ok, false);
+  assert.equal(normalizeServiceEndpoint('http:127.0.0.1:11434/v1').ok, false);
+  assert.equal(normalizeServiceEndpoint('bad-scheme:notaport/v1').ok, false);
+
+  // 2) [P2-2 ③] Standalone `listModels` security enforcement (non-loopback HTTP reject, mismatched boundEndpointKey reject, loopback header strip)
+  const standaloneCalls = [];
+  const rawMockFetch = async (url, init) => {
+    standaloneCalls.push({ url, headers: structuredClone(init?.headers ?? {}) });
+    const data = { data: [{ id: 'm-local' }] };
+    return { ok: true, status: 200, json: () => data, text: () => JSON.stringify(data) };
+  };
+  await assert.rejects(
+    () => listModels({ fetch: rawMockFetch, baseUrl: 'http://api.example.com/v1', apiKey: 'sk-1' }),
+    (err) => err?.code === 'insecure-url',
+  );
+  await assert.rejects(
+    () => listModels({
+      fetch: rawMockFetch,
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: 'sk-deepseek',
+      boundEndpointKey: 'https://api.deepseek.com/v1',
+      authMode: 'key',
+    }),
+    (err) => err?.code === 'auth-pending',
+  );
+  await assert.rejects(
+    () => listModels({
+      fetch: rawMockFetch,
+      baseUrl: 'http://127.0.0.1:11434/v1',
+      apiKey: 'sk-deepseek',
+      boundEndpointKey: 'https://api.deepseek.com/v1',
+      authMode: 'key',
+    }),
+    (err) => err?.code === 'auth-pending',
+  );
+  assert.equal(standaloneCalls.length, 0, 'rejected listModels calls must send 0 packets');
+
+  const tmpStoreMap = new Map();
+  const tmpStore = createStore({
+    get: async (k) => (tmpStoreMap.has(k) ? JSON.parse(tmpStoreMap.get(k)) : undefined),
+    set: async (k, v) => { tmpStoreMap.set(k, JSON.stringify(v)); },
+    delete: async (k) => { tmpStoreMap.delete(k); },
+  });
+  const tmpCreds = createCredentialManager({
+    folium: { secrets: { get: async () => null, set: async () => {} }, net: { fetch: rawMockFetch } },
+    store: tmpStore,
+  });
+  const loopNorm = normalizeServiceEndpoint('http://127.0.0.1:11434/v1');
+  const boundLoopFetch = tmpCreds.createBoundFetch(loopNorm, {
+    authMode: 'none',
+    boundEndpointKey: loopNorm.endpointKey,
+    apiKey: 'sk-should-be-stripped',
+  });
+  const listedLocal = await listModels({
+    fetch: boundLoopFetch,
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    apiKey: 'sk-should-be-stripped',
+    boundEndpointKey: loopNorm.endpointKey,
+    authMode: 'none',
+  });
+  assert.deepEqual(listedLocal, ['m-local']);
+  assert.equal(standaloneCalls.length, 1);
+  assert.equal('Authorization' in standaloneCalls[0].headers, false, 'listModels on keyless loopback must strip Authorization');
+
+  // 3) [P2-1] 32-entry LRU cap + <8000 UTF-8 bytes guard + `init()` self-healing when `mod-data` (`endpointAuth`) is wiped
+  const lruSecrets = new Map();
+  const lruStorage = new Map();
+  const lruStore = createStore({
+    get: async (k) => (lruStorage.has(k) ? JSON.parse(lruStorage.get(k)) : undefined),
+    set: async (k, v) => { lruStorage.set(k, JSON.stringify(v)); },
+    delete: async (k) => { lruStorage.delete(k); },
+  });
+  const lruCreds = createCredentialManager({
+    folium: {
+      secrets: {
+        get: async (k) => lruSecrets.get(k) ?? null,
+        set: async (k, v) => { if (v === null || v === undefined || v === '') lruSecrets.delete(k); else lruSecrets.set(k, String(v)); },
+      },
+      net: { fetch: rawMockFetch },
+    },
+    store: lruStore,
+  });
+  for (let i = 0; i < 36; i += 1) {
+    await lruCreds.saveKeyForEndpoint(`https://ep-${i}.example.com/v1`, `sk-key-number-${i}-${'x'.repeat(40)}`);
+    const ledger = JSON.parse(lruStorage.get('endpointAuth'));
+    ledger.bound[`https://ep-${i}.example.com/v1`].at = 1000 + i;
+    lruStorage.set('endpointAuth', JSON.stringify(ledger));
+  }
+  await lruCreds.saveKeyForEndpoint('https://ep-35.example.com/v1', `sk-key-number-35-${'x'.repeat(40)}`);
+  const rawVaultStr = lruSecrets.get('apiKey');
+  assert.ok(new TextEncoder().encode(rawVaultStr).length < 8000, 'vault secret stays under 8000 UTF-8 bytes');
+  const parsedVaultObj = JSON.parse(rawVaultStr.slice('\u0000stage-control-keys-v1:'.length));
+  assert.ok(Object.keys(parsedVaultObj.keys).length <= 32, 'LRU prunes vault.keys to at most 32 endpoints');
+  assert.equal(Boolean(parsedVaultObj.keys['https://ep-0.example.com/v1']), false, 'oldest endpoint evicted');
+  assert.ok(parsedVaultObj.keys['https://ep-35.example.com/v1'], 'newest active endpoint retained');
+
+  // Wipe `endpointAuth` from `mod-data` -> fresh credential manager `init()` must self-heal bound keys from encrypted vault!
+  lruStorage.delete('endpointAuth');
+  const healedStore = createStore({
+    get: async (k) => (lruStorage.has(k) ? JSON.parse(lruStorage.get(k)) : undefined),
+    set: async (k, v) => { lruStorage.set(k, JSON.stringify(v)); },
+    delete: async (k) => { lruStorage.delete(k); },
+  });
+  const healedCreds = createCredentialManager({
+    folium: {
+      secrets: {
+        get: async (k) => lruSecrets.get(k) ?? null,
+        set: async (k, v) => { if (v === null || v === undefined || v === '') lruSecrets.delete(k); else lruSecrets.set(k, String(v)); },
+      },
+      net: { fetch: rawMockFetch },
+    },
+    store: healedStore,
+  });
+  const healedInspect = await healedCreds.inspectEndpoint('https://ep-35.example.com/v1');
+  assert.equal(healedInspect.ok, true, 'init() self-heals bound keys when mod-data endpointAuth was wiped');
+  assert.equal(healedInspect.status, 'bound-key');
+
+  // 4) [P2-2 ① + P1-1 + P1-2 + P1-4 + P2-2 describeAbort] Full async Electron IPC simulation
+  const storageMap = new Map();
+  const secretsMap = new Map([['apiKey', 'sk-unconfirmed-v200']]);
+  const secretSubs = new Set();
+  const spyRequests = [];
+  let describeDelayMs = 0;
+
+  const storageApi = {
+    get: async (k) => (storageMap.has(k) ? JSON.parse(storageMap.get(k)) : undefined),
+    set: async (k, v) => { storageMap.set(k, JSON.stringify(v)); },
+    delete: async (k) => { storageMap.delete(k); },
+    keys: async () => [...storageMap.keys()],
+  };
+  // Simulate Electron dual-channel async IPC: `secrets.set` resolves first, `fSecretChanged` arrives 15ms AFTER `finally`!
+  const secretsApi = {
+    get: async (k) => secretsMap.get(k) ?? null,
+    has: async (k) => secretsMap.has(k),
+    set: async (k, v) => {
+      if (v === null || v === undefined || v === '') secretsMap.delete(k);
+      else secretsMap.set(k, String(v));
+      setTimeout(() => {
+        for (const fn of [...secretSubs]) fn(k);
+      }, 15);
+    },
+    subscribe: (fn) => { secretSubs.add(fn); return () => secretSubs.delete(fn); },
+  };
+
+  let hostMode = 'classic';
+  const lines = [
+    { startTime: 5, endTime: 9, content: '测试第一句歌词' },
+    { startTime: 10, endTime: 14, content: '测试第二句歌词' },
+  ];
+  let onScreenLines = lines;
+  let omniLyricsDelayMs = 0;
+  const song1 = { id: 'r2-1', source: 'netease', title: '二轮测试曲一', artist: '歌手甲', ref: 'r1' };
+  const song2 = { id: 'r2-2', source: 'netease', title: '二轮测试曲二', artist: '歌手乙', ref: 'r2' };
+  let activeSong = song1;
+  let listExtraMod = false;
+
+  const cfg = {
+    provider: 'deepseek',
+    baseUrl: '',
+    model: 'deepseek-chat',
+    thinking: 'none',
+    temperature: 0.2,
+    autoDecide: true,
+    applyParams: true,
+    beatFx: false,
+    adjustIntensity: false,
+    audioProbe: false,
+    describeMods: false,
+    learnTaste: false,
+    remember: true,
+    prefetch: true,
+    economy: false,
+    userHint: '',
+    currency: '¥',
+    priceIn: 0,
+    priceOut: 0,
+  };
+
+  const makeFolium = () => ({
+    modId: 'lyric-ai-director-plus',
+    host: { folium: { major: 2, minor: 4 } },
+    log: { info() {}, warn() {}, error() {} },
+    ui: { toast() {}, openPlayerPanel() {} },
+    visualizer: {
+      listModes: () => [
+        { id: 'classic', label: '流光', kind: 'builtin', tuning: {}, beatEffects: [] },
+        { id: 'machi', label: '町景', kind: 'builtin', tuning: {}, beatEffects: [] },
+        ...(listExtraMod ? [{ id: 'mod:slow-describe:stage', label: '慢速测试模组', kind: 'mod', tuning: {}, beatEffects: [] }] : []),
+      ],
+      getMode: () => hostMode,
+      setMode: (m) => { hostMode = m; return { ok: true, mode: m }; },
+      getTuning: () => ({}),
+      setTuning: () => ({ ok: true, tuning: {}, ignored: [] }),
+      getBeatEffects: () => ({ smartBeat: 'off', effects: [] }),
+      setBeatEffects: () => ({ ok: true, state: { smartBeat: 'off', effects: [] }, ignored: [] }),
+      getAnimationIntensity: () => 'normal',
+      setAnimationIntensity: () => ({ ok: true, intensity: 'normal' }),
+    },
+    events: { on: () => () => {} },
+    playback: {
+      getState: () => ({ song: activeSong, position: 0, duration: 180, state: 'playing' }),
+      getLoopMode: () => 'off',
+      getQueue: () => ({ kind: 'queue', version: 'v1', length: 2, currentIndex: 0, items: [{ index: 0, song: song1 }, { index: 1, song: song2 }] }),
+    },
+    omni: {
+      getLyrics: async () => {
+        if (omniLyricsDelayMs > 0) await new Promise((r) => setTimeout(r, omniLyricsDelayMs));
+        return { isPureMusic: false, lines };
+      },
+    },
+    lyrics: { getLines: () => onScreenLines, isPureMusicText: () => false },
+    storage: storageApi,
+    secrets: secretsApi,
+    net: {
+      fetch: async (url, init) => {
+        spyRequests.push({ url, headers: structuredClone(init?.headers ?? {}), rawInit: JSON.stringify(init ?? {}) });
+        if (url.endsWith('/models')) {
+          const data = { data: [{ id: 'deepseek-chat' }, { id: 'gpt-4o-mini' }] };
+          return { ok: true, status: 200, json: () => data, text: () => JSON.stringify(data) };
+        }
+        const body = JSON.parse(init.body);
+        const sys = body.messages[0].content;
+        if (sys.includes('视觉分析师') && describeDelayMs > 0) {
+          await new Promise((r) => setTimeout(r, describeDelayMs));
+        }
+        const reply = sys.includes('视觉分析师')
+          ? { profiles: { 'mod:slow-describe:stage': { host: '慢模组', axes: { motion: 0.5, density: 0.5, warmth: 0.5, space: 0.5, story: 0.5 }, energy: [0.2, 0.8], pace: 'medium', valence: 'neutral', fit: ['流行'], avoid: [], keywords: ['测试'] } } }
+          : sys.includes('你是音乐分析师')
+            ? { summary: '夜风', pace: 'medium', valence: 'neutral', mood: ['温柔'], tags: ['流行'], energy: { overall: 0.45 }, visual: { motion: 0.4, density: 0.4, warmth: 0.6, space: 0.6, story: 0.7 }, known: false, confidence: 0.8 }
+            : { mode: 'machi', altMode: 'classic', animationIntensity: 'normal', params: {}, beatEffects: {}, reason: '贴合', confidence: 0.85 };
+        const data = { choices: [{ message: { content: JSON.stringify(reply) } }], usage: { prompt_tokens: 10, completion_tokens: 8 } };
+        return { ok: true, status: 200, json: () => data, text: () => JSON.stringify(data) };
+      },
+    },
+  });
+
+  // [P2-2 ①] Boot #1 migrates raw legacy key to `isVault` envelope WITHOUT confirming; Boot #2 restarts and MUST still pause in `auth-pending`!
+  const f1 = makeFolium();
+  const dir1 = createDirector({ folium: f1, host: createHostAdapter(f1), store: createStore(storageApi), settings: () => ({ ...cfg }), userChangeGraceMs: 15, maxSafeWaitMs: 40 });
+  const unsub1 = secretsApi.subscribe((k) => { if (k === 'apiKey') dir1.onSecretChanged(); });
+  await dir1.start();
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(dir1.getState().current?.phase, 'auth-pending');
+  assert.equal(spyRequests.length, 0);
+  unsub1();
+  dir1.stop();
+
+  const f2 = makeFolium();
+  const store2 = createStore(storageApi);
+  const dir2 = createDirector({ folium: f2, host: createHostAdapter(f2), store: store2, settings: () => ({ ...cfg }), userChangeGraceMs: 15, maxSafeWaitMs: 40 });
+  const unsub2 = secretsApi.subscribe((k) => { if (k === 'apiKey') dir2.onSecretChanged(); });
+  await dir2.start();
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(dir2.getState().current?.phase, 'auth-pending', 'second cold boot with unconfirmed vault.legacy must stay paused in auth-pending');
+  assert.equal(spyRequests.length, 0, 'second cold boot sends 0 outbound calls');
+
+  // [P1-2] Switch to loopback while legacy key exists -> click `clearUnboundKey()` ("清空旧密钥") with delayed async IPC echo:
+  // MUST NOT auto-switch loopback into `mode: 'none'` and MUST NOT start firing loopback auto-requests!
+  cfg.provider = 'custom';
+  cfg.baseUrl = 'http://127.0.0.1:11434/v1';
+  await dir2.onSetupChanged();
+  await dir2.clearUnboundKey();
+  await new Promise((r) => setTimeout(r, 60)); // wait past 15ms async `fSecretChanged` IPC delivery!
+  const ledgerAfterClearUnbound = await store2.get('endpointAuth');
+  assert.notEqual(
+    ledgerAfterClearUnbound?.bound?.['http://127.0.0.1:11434/v1']?.mode,
+    'none',
+    'clearUnboundKey with delayed async IPC echo must NEVER forge mode:none on loopback',
+  );
+  assert.equal(spyRequests.length, 0, 'clearing unbound key must not silently start loopback auto-requests without confirmKeylessLocalEndpoint');
+
+  // [P1-1 part 2] Writing a secret in Folia Settings while `baseUrl` is an insecure/invalid HTTP URL MUST NOT pollute `vault.legacy`!
+  cfg.provider = 'deepseek';
+  cfg.baseUrl = '';
+  await dir2.onSetupChanged();
+  await dir2.saveEndpointApiKey('sk-deepseek-good');
+  await new Promise((r) => setTimeout(r, 60));
+  spyRequests.length = 0;
+
+  cfg.provider = 'custom';
+  cfg.baseUrl = 'http://test-proxy.example.com/v1'; // insecure non-loopback HTTP!
+  await dir2.onSetupChanged();
+  await secretsApi.set('apiKey', 'sk-for-insecure-http-only');
+  await new Promise((r) => setTimeout(r, 60)); // wait for async `fSecretChanged` + rejection restore
+  assert.equal(
+    String(secretsMap.get('apiKey') ?? '').includes('sk-for-insecure-http-only'),
+    false,
+    'secret entered under insecure HTTP URL must be rejected and purged, never stored in vault.legacy',
+  );
+
+  // Switch to an unbound HTTPS provider (`moonshot`) -> `hasLegacyKey` MUST be false (no "确认旧密钥归属此地址" trap!)
+  cfg.provider = 'moonshot';
+  cfg.baseUrl = '';
+  await dir2.onSetupChanged();
+  assert.equal(dir2.getState().auth?.hasLegacyKey, false, 'moonshot must NOT see a polluted legacy key from insecure HTTP');
+  assert.equal(spyRequests.length, 0);
+
+  // [P1-1 part 1] Native Folia Settings "清除" button (`secrets.set('apiKey', null)`) while on another provider MUST wipe vault cleanly without bouncing back!
+  await secretsApi.set('apiKey', null);
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(secretsMap.has('apiKey'), false, 'native Settings Clear must leave apiKey slot empty without writing residual envelope back');
+  cfg.provider = 'deepseek';
+  await dir2.onSetupChanged();
+  assert.equal(dir2.getState().auth?.status, 'no-key', 'previously bound DeepSeek key is cleanly cleared after native Settings Clear');
+
+  // [P1-4] During the 5s `lyricsFor` wait window, switch provider -> `auth-pending`, then bind new key -> MUST immediately unfreeze and decide!
+  await dir2.saveEndpointApiKey('sk-deepseek-v2');
+  await new Promise((r) => setTimeout(r, 60));
+  spyRequests.length = 0;
+  hostMode = 'classic';
+  onScreenLines = []; // force `lyricsFor` into its 5000ms wait loop!
+  omniLyricsDelayMs = 400;
+  const songWait = { id: 'r2-wait', source: 'netease', title: '等歌词切服务商测试', artist: '歌手丙', ref: 'rw' };
+  activeSong = songWait;
+  dir2.onSongChanged(songWait); // fire-and-forget just like `folium.events.on('playback.songChanged', ...)`
+  await new Promise((r) => setTimeout(r, 35)); // now mid-wait inside `lyricsFor`!
+  assert.equal(dir2.getState().current?.phase, 'waiting-lyrics');
+  assert.equal(dir2.getState().busy, true);
+
+  // Switch provider to unbound OpenAI mid-lyrics-wait
+  cfg.provider = 'openai';
+  cfg.model = 'gpt-4o-mini';
+  await dir2.onSetupChanged();
+  assert.equal(dir2.getState().current?.phase, 'auth-pending');
+
+  // Supply lyrics and immediately bind OpenAI key -> must NOT stay frozen in `auth-pending`!
+  onScreenLines = lines;
+  dir2.onLyricsLoaded(songWait, lines);
+  await dir2.saveEndpointApiKey('sk-openai-unfreeze');
+  for (let i = 0; i < 40 && hostMode !== 'machi'; i += 1) await new Promise((r) => setTimeout(r, 25));
+  assert.equal(hostMode, 'machi', 'binding key after provider switch during lyrics wait must immediately resume decision without freezing');
+  assert.ok(spyRequests.length >= 2);
+  assert.ok(spyRequests.every((r) => r.url.startsWith('https://api.openai.com/v1/') && r.headers.Authorization === 'Bearer sk-openai-unfreeze'));
+
+  // [P2-2 describeAbort] Switching endpoint mid-`redescribeMods` immediately aborts the in-flight describe request!
+  listExtraMod = true;
+  describeDelayMs = 2000;
+  const describePromise = dir2.redescribeMods({ force: true, silent: true });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(dir2.getState().describingMods, true, 'redescribeMods is in-flight');
+  const t0 = performance.now();
+  cfg.provider = 'moonshot'; // unbound provider -> triggers abort!
+  await dir2.onSetupChanged();
+  await describePromise;
+  const elapsed = performance.now() - t0;
+  assert.ok(elapsed < 500, `redescribeMods must abort promptly on endpoint change (took ${Math.round(elapsed)}ms)`);
+  assert.equal(dir2.getState().describingMods, false);
+
+  unsub2();
+  dir2.stop();
 });
 
 for (const run of pending) await run();

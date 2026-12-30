@@ -34,6 +34,38 @@ const VALID_INTENSITIES = ['calm', 'normal', 'chaotic'];
 const SETUP_PAUSE_PHASES = ['no-key', 'no-config', 'auth-pending', 'insecure-url', 'invalid-url'];
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const abortErr = () => Object.assign(new Error('请求已取消'), { name: 'AbortError', aborted: true });
+const raceSleep = (ms, signal) => new Promise((resolve) => {
+  if (!signal) {
+    setTimeout(resolve, ms);
+    return;
+  }
+  if (signal.aborted) {
+    resolve();
+    return;
+  }
+  const onAbort = () => {
+    clearTimeout(timer);
+    resolve();
+  };
+  const timer = setTimeout(() => {
+    signal.removeEventListener?.('abort', onAbort);
+    resolve();
+  }, ms);
+  signal.addEventListener?.('abort', onAbort, { once: true });
+});
+const raceAbort = (promise, signal) => {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(abortErr());
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(abortErr());
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (val) => { signal.removeEventListener('abort', onAbort); resolve(val); },
+      (err) => { signal.removeEventListener('abort', onAbort); reject(err); },
+    );
+  });
+};
 
 export const isSafeMoment = (lines, pos) => {
   const timed = (Array.isArray(lines) ? lines : [])
@@ -83,6 +115,7 @@ export const createDirector = ({
   let manualTuneAbort = null;
   let decideAbort = null;
   let prepareAbort = null;
+  let describeAbort = null;
   let disposed = false;
   let themeReady = false;
   let pendingIntensity = null; // { key, value }
@@ -267,6 +300,17 @@ export const createDirector = ({
 
   // ------------------------------------------------------------ silent mod description
 
+  const abortCurrentDecision = () => {
+    decideAbort?.abort();
+    decideAbort = null;
+    busy = null;
+  };
+
+  const abortDescribeMods = () => {
+    describeAbort?.abort();
+    describeAbort = null;
+  };
+
   const redescribeMods = async ({ force = false, silent = false } = {}) => {
     if (describingMods || disposed) return '正在认识模组中…';
     const liveModes = syncCatalogModes();
@@ -274,29 +318,36 @@ export const createDirector = ({
     const unknown = catalog.listUnprofiledModes(liveModes);
     if (unknown.length === 0) return '当前安装的模组都已认识';
 
+    abortDescribeMods();
+    const controller = new AbortController();
+    describeAbort = controller;
     describingMods = true;
     emit();
     let recognized = 0;
     try {
       for (let i = 0; i < unknown.length; i += DESCRIBE_BATCH_SIZE) {
-        if (disposed) break;
+        if (disposed || controller.signal.aborted) break;
         const batch = unknown.slice(i, i + DESCRIBE_BATCH_SIZE);
         const prompt = catalog.buildDescribePrompt(batch);
         const { json } = await callModelMessages(null, [
           { role: 'system', content: prompt.system },
           { role: 'user', content: prompt.user },
-        ]);
+        ], controller.signal);
+        if (controller.signal.aborted) break;
         const parsed = catalog.parseDescribeResponse(json, batch);
         recognized += Object.keys(parsed).length;
         if (Object.keys(parsed).length > 0) await catalog.saveGeneratedProfiles(parsed);
       }
+      if (controller.signal.aborted) return null;
       if (current?.brief) current.ranked = rankForPanel(current.brief, current.audioFp, current.priorRecent);
       return `已认识 ${recognized} 个新模组`;
     } catch (error) {
-      if (!silent) throw error;
+      const isAbort = controller.signal.aborted || error?.aborted || error?.name === 'AbortError';
+      if (!silent && !isAbort) throw error;
       log?.info?.('后台静默认识新模组跳过', { message: String(error?.message ?? error) });
       return null;
     } finally {
+      if (describeAbort === controller) describeAbort = null;
       describingMods = false;
       emit();
     }
@@ -313,23 +364,29 @@ export const createDirector = ({
 
   // ------------------------------------------------------------ lyrics & ranking helpers
 
-  const lyricsFor = async (song, key, gen) => {
+  const lyricsFor = async (song, key, gen, signal = null) => {
     const until = performance.now() + LYRICS_WAIT_MS;
     while (performance.now() < until) {
+      if (signal?.aborted) throw abortErr();
       if (gen !== generation || disposed) return null;
       if (lastLyrics.key === key) return lastLyrics.lines;
-      await sleep(120);
+      await raceSleep(120, signal);
     }
+    if (signal?.aborted) throw abortErr();
+    if (gen !== generation || disposed) return null;
     if (lastLyrics.key === key) return lastLyrics.lines;
     if (songKeyOf(folium.playback.getState().song) === key) {
       const onScreen = folium.lyrics.getLines();
       if (onScreen.length > 0) return onScreen;
     }
     if (song?.ref && typeof folium.omni?.getLyrics === 'function') {
+      if (signal?.aborted) throw abortErr();
       try {
-        const fetched = await folium.omni.getLyrics(song);
-        if (fetched.lines.length > 0) return fetched.lines;
+        const fetched = await raceAbort(folium.omni.getLyrics(song), signal);
+        if (signal?.aborted) throw abortErr();
+        if (fetched?.lines?.length > 0) return fetched.lines;
       } catch (error) {
+        if (error?.name === 'AbortError' || error?.aborted || signal?.aborted) throw abortErr();
         log?.info?.('在线歌词也拿不到，按无歌词处理', { message: String(error?.code ?? error?.message ?? error) });
       }
     }
@@ -955,7 +1012,7 @@ export const createDirector = ({
   };
 
   const runDecision = (gen, options = {}) => {
-    decideAbort?.abort();
+    abortCurrentDecision();
     const controller = new AbortController();
     decideAbort = controller;
     const target = current;
@@ -967,7 +1024,7 @@ export const createDirector = ({
       const entry = (await store.getSong(key)) ?? {};
       let lines = [];
       if (!entry.b || options.rebrief) {
-        lines = await lyricsFor(song, key, gen);
+        lines = await lyricsFor(song, key, gen, controller.signal);
         if (lines === null) return null;
       } else {
         lines = lastLyrics.key === key ? lastLyrics.lines : folium.lyrics.getLines();
@@ -1034,7 +1091,7 @@ export const createDirector = ({
     }
 
     if (settleTimer) settleSwitch(current).catch(() => {});
-    decideAbort?.abort();
+    abortCurrentDecision();
     manualTuneAbort?.abort();
     prepareAbort?.abort();
     prepareAbort = null;
@@ -1251,7 +1308,7 @@ export const createDirector = ({
     const prevMode = host.getMode();
 
     applyToken += 1;
-    decideAbort?.abort();
+    abortCurrentDecision();
     manualTuneAbort?.abort();
     manualTuneEpoch += 1;
     const myEpoch = manualTuneEpoch;
@@ -1413,7 +1470,8 @@ export const createDirector = ({
     applyToken += 1;
     manualTuneEpoch += 1;
     pendingIntensity = null;
-    decideAbort?.abort();
+    abortCurrentDecision();
+    abortDescribeMods();
     manualTuneAbort?.abort();
     prepareAbort?.abort();
     clearTimeout(prepareTimer);
@@ -1427,7 +1485,8 @@ export const createDirector = ({
     const nextEpKey = info.endpointKey ?? `invalid:${rawBaseUrl}`;
 
     if (lastObservedEndpointKey !== null && nextEpKey !== lastObservedEndpointKey) {
-      decideAbort?.abort();
+      abortCurrentDecision();
+      abortDescribeMods();
       prepareAbort?.abort();
       prepareAbort = null;
       manualTuneAbort?.abort();
@@ -1438,6 +1497,8 @@ export const createDirector = ({
     lastObservedEndpointKey = nextEpKey;
 
     if (!info.readyForAuto) {
+      abortCurrentDecision();
+      abortDescribeMods();
       clearTimeout(prepareTimer);
       prepareAbort?.abort();
       prepareAbort = null;

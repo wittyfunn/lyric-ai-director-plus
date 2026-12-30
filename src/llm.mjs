@@ -73,9 +73,15 @@ const resolveAuthorizedKey = ({ baseUrl, targetUrl, apiKey, boundEndpointKey, au
   if (!targetNorm.ok) {
     throw Object.assign(new Error(targetNorm.reason), { code: targetNorm.code });
   }
+  if (authMode === 'none') {
+    if (boundEndpointKey !== undefined && boundEndpointKey !== targetNorm.endpointKey) {
+      throw Object.assign(new Error('请求目标地址与当前绑定接口不一致，已拒绝发包'), { code: 'auth-pending' });
+    }
+    if (targetNorm.isLoopback) return '';
+    throw Object.assign(new Error('非本机接口不允许无密钥模式，已拦截请求'), { code: 'auth-pending' });
+  }
   if (boundEndpointKey !== undefined) {
-    if (authMode === 'none' || !boundEndpointKey || boundEndpointKey !== targetNorm.endpointKey) {
-      if (targetNorm.isLoopback) return '';
+    if (!boundEndpointKey || boundEndpointKey !== targetNorm.endpointKey) {
       throw Object.assign(new Error('服务地址已变更或旧密钥归属待确认，已拦截请求以防密钥外发'), { code: 'auth-pending' });
     }
   }

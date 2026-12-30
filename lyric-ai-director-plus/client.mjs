@@ -3757,7 +3757,10 @@ const isStrictLoopbackHost = (hostname) => {
   return bare === 'localhost' || bare === '127.0.0.1' || bare === '::1';
 };
 
-const EXPLICIT_SCHEME_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*):/;
+const SCHEME_SLASH_SLASH_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//;
+const KNOWN_SCHEME_NO_SLASH_RE = /^(?:https?|ftp|file|ws|wss|data|javascript|blob|mailto):/i;
+const NON_PORT_COLON_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:(?!\d+(?:[/?#]|$))/;
+const BARE_LOOPBACK_NO_SCHEME_RE = /^(?:localhost|127\.0\.0\.1|\[::1\]|::1)(?::\d+)?(?:[/?#]|$)/i;
 const LITERAL_LOOPBACK_AUTHORITY_RE = /^(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i;
 
 /**
@@ -3778,7 +3781,7 @@ const normalizeServiceEndpoint = (rawBase) => {
       reason: '还没有选择服务商或填写接口地址（设置 → 模组 → 花笺出品 · AI 歌词舞台总控）',
     };
   }
-  if (raw.startsWith('//')) {
+  if (raw.startsWith('//') || raw.includes('\\')) {
     return {
       ok: false,
       code: 'invalid-url',
@@ -3787,7 +3790,7 @@ const normalizeServiceEndpoint = (rawBase) => {
   }
 
   let candidate = raw;
-  const schemeMatch = EXPLICIT_SCHEME_RE.exec(raw);
+  const schemeMatch = SCHEME_SLASH_SLASH_RE.exec(raw);
   if (schemeMatch) {
     const scheme = schemeMatch[1].toLowerCase();
     if (scheme !== 'https' && scheme !== 'http') {
@@ -3797,13 +3800,31 @@ const normalizeServiceEndpoint = (rawBase) => {
         reason: '安全限制：仅允许 HTTPS 或本机回环 HTTP（localhost / 127.0.0.1 / [::1]）',
       };
     }
-    if (!/^https?:\/\//i.test(raw)) {
+  } else if (KNOWN_SCHEME_NO_SLASH_RE.test(raw)) {
+    if (/^https?:/i.test(raw)) {
       return {
         ok: false,
         code: 'invalid-url',
         reason: '接口地址格式有误：协议后缺少 //',
       };
     }
+    return {
+      ok: false,
+      code: 'insecure-url',
+      reason: '安全限制：仅允许 HTTPS 或本机回环 HTTP（localhost / 127.0.0.1 / [::1]）',
+    };
+  } else if (NON_PORT_COLON_RE.test(raw)) {
+    return {
+      ok: false,
+      code: 'invalid-url',
+      reason: '接口地址格式有误：请检查协议头或端口号',
+    };
+  } else if (BARE_LOOPBACK_NO_SCHEME_RE.test(raw)) {
+    return {
+      ok: false,
+      code: 'invalid-url',
+      reason: '本机服务地址请显式填写 http:// 或 https://（例如 http://127.0.0.1:11434/v1）',
+    };
   } else {
     candidate = `https://${raw}`;
   }
@@ -3973,9 +3994,15 @@ const resolveAuthorizedKey = ({ baseUrl, targetUrl, apiKey, boundEndpointKey, au
   if (!targetNorm.ok) {
     throw Object.assign(new Error(targetNorm.reason), { code: targetNorm.code });
   }
+  if (authMode === 'none') {
+    if (boundEndpointKey !== undefined && boundEndpointKey !== targetNorm.endpointKey) {
+      throw Object.assign(new Error('请求目标地址与当前绑定接口不一致，已拒绝发包'), { code: 'auth-pending' });
+    }
+    if (targetNorm.isLoopback) return '';
+    throw Object.assign(new Error('非本机接口不允许无密钥模式，已拦截请求'), { code: 'auth-pending' });
+  }
   if (boundEndpointKey !== undefined) {
-    if (authMode === 'none' || !boundEndpointKey || boundEndpointKey !== targetNorm.endpointKey) {
-      if (targetNorm.isLoopback) return '';
+    if (!boundEndpointKey || boundEndpointKey !== targetNorm.endpointKey) {
       throw Object.assign(new Error('服务地址已变更或旧密钥归属待确认，已拦截请求以防密钥外发'), { code: 'auth-pending' });
     }
   }
@@ -4167,6 +4194,9 @@ const { normalizeServiceEndpoint } = __providers;
 
 const VAULT_PREFIX = '\u0000stage-control-keys-v1:';
 const AUTH_STORE_KEY = 'endpointAuth';
+const MAX_VAULT_ENDPOINTS = 32;
+const MAX_SECRET_UTF8_BYTES = 8000;
+const utf8Encoder = new TextEncoder();
 
 /** Non-reversible 64-bit dual-FNV1a tag for matching bound secret state without storing secrets in `mod-data.json`. */
 const keyFingerprint = (secret) => {
@@ -4207,7 +4237,8 @@ const parseRawSecretSlot = (raw) => {
 
 const createCredentialManager = ({ folium, store }) => {
   let initPromise = null;
-  let selfWriteDepth = 0;
+  let lastSelfWrittenRaw = undefined;
+  let pendingNullEchoes = 0;
   let memVault = { keys: {}, legacy: null };
   let cachedStatus = {
     status: 'no-config',
@@ -4234,26 +4265,70 @@ const createCredentialManager = ({ folium, store }) => {
     return clean;
   };
 
-  const writeVaultToSecrets = async (vault) => {
-    const cleanKeys = {};
+  const encodeVault = (keysObj, legacyVal) => `${VAULT_PREFIX}${JSON.stringify({ keys: keysObj, legacy: legacyVal })}`;
+
+  const writeVaultToSecrets = async (vault, { ledger = null, protectEndpointKey = null } = {}) => {
+    const rawKeys = {};
     for (const [ep, val] of Object.entries(vault?.keys ?? {})) {
-      if (typeof ep === 'string' && ep && typeof val === 'string' && val) cleanKeys[ep] = val;
+      if (typeof ep === 'string' && ep && typeof val === 'string' && val) rawKeys[ep] = val;
     }
     const cleanLegacy = typeof vault?.legacy === 'string' && vault.legacy ? vault.legacy : null;
+
+    // [P2-1] LRU cap (max 32 endpoints) & <8000 UTF-8 bytes safety limit (`modSecrets.cjs` max 8192B),
+    // always protecting `protectEndpointKey` from eviction.
+    const activeLedger = ledger ?? (await loadAuthLedger()) ?? { v: 1, bound: {} };
+    const sortedEps = Object.keys(rawKeys).sort((a, b) => {
+      if (a === protectEndpointKey) return -1;
+      if (b === protectEndpointKey) return 1;
+      const atA = Number(activeLedger.bound?.[a]?.at) || 0;
+      const atB = Number(activeLedger.bound?.[b]?.at) || 0;
+      return atB - atA;
+    });
+
+    const cleanKeys = {};
+    const evictedEps = [];
+    for (let i = 0; i < sortedEps.length; i += 1) {
+      const ep = sortedEps[i];
+      if (i < MAX_VAULT_ENDPOINTS) cleanKeys[ep] = rawKeys[ep];
+      else evictedEps.push(ep);
+    }
+
+    const keptOrder = sortedEps.slice(0, Math.min(sortedEps.length, MAX_VAULT_ENDPOINTS));
+    while (
+      keptOrder.length > 1
+      && utf8Encoder.encode(encodeVault(cleanKeys, cleanLegacy)).length > MAX_SECRET_UTF8_BYTES
+    ) {
+      const dropIdx = keptOrder[keptOrder.length - 1] === protectEndpointKey ? keptOrder.length - 2 : keptOrder.length - 1;
+      if (dropIdx < 0) break;
+      const [dropped] = keptOrder.splice(dropIdx, 1);
+      delete cleanKeys[dropped];
+      evictedEps.push(dropped);
+    }
+
+    const isEmpty = Object.keys(cleanKeys).length === 0 && !cleanLegacy;
+    const targetRaw = isEmpty ? null : encodeVault(cleanKeys, cleanLegacy);
+    if (targetRaw !== null && utf8Encoder.encode(targetRaw).length > MAX_SECRET_UTF8_BYTES) {
+      throw new Error('密钥内容过长（超过宿主 8 KB 加密上限），请检查是否误粘贴了多余内容');
+    }
+
     memVault = { keys: cleanKeys, legacy: cleanLegacy };
 
-    if (typeof folium?.secrets?.set === 'function') {
-      selfWriteDepth += 1;
-      try {
-        if (Object.keys(cleanKeys).length === 0 && !cleanLegacy) {
-          await folium.secrets.set('apiKey', null);
-        } else {
-          const encoded = `${VAULT_PREFIX}${JSON.stringify({ keys: cleanKeys, legacy: cleanLegacy })}`;
-          await folium.secrets.set('apiKey', encoded);
+    if (evictedEps.length > 0 && activeLedger.bound) {
+      let ledgerDirty = false;
+      for (const ep of evictedEps) {
+        if (activeLedger.bound[ep]?.mode === 'key') {
+          delete activeLedger.bound[ep];
+          ledgerDirty = true;
         }
-      } finally {
-        selfWriteDepth -= 1;
       }
+      if (ledgerDirty) await saveAuthLedger(activeLedger);
+    }
+
+    if (typeof folium?.secrets?.set === 'function') {
+      lastSelfWrittenRaw = targetRaw;
+      if (targetRaw === null) pendingNullEchoes += 1;
+      else pendingNullEchoes = 0;
+      await folium.secrets.set('apiKey', targetRaw);
     }
   };
 
@@ -4266,7 +4341,26 @@ const createCredentialManager = ({ folium, store }) => {
 
         if (parsed.isVault) {
           memVault = { keys: parsed.keys, legacy: parsed.legacy };
-          if (!ledger) await saveAuthLedger({ v: 1, bound: {} });
+          lastSelfWrittenRaw = raw;
+          // [P2-1] Self-heal missing/desynced `endpointAuth` in `mod-data.json` from encrypted `parsed.keys`
+          // (never auto-binding `parsed.legacy`!).
+          const healedBound = { ...(ledger?.bound ?? {}) };
+          let healed = !ledger;
+          const now = Date.now();
+          for (const [ep, val] of Object.entries(parsed.keys)) {
+            const fp = keyFingerprint(val);
+            if (!healedBound[ep] || healedBound[ep].mode !== 'key' || healedBound[ep].fp !== fp) {
+              healedBound[ep] = { mode: 'key', fp, at: Number(healedBound[ep]?.at) || now };
+              healed = true;
+            }
+          }
+          for (const [ep, meta] of Object.entries(healedBound)) {
+            if (meta?.mode === 'key' && !parsed.keys[ep]) {
+              delete healedBound[ep];
+              healed = true;
+            }
+          }
+          if (healed) await saveAuthLedger({ v: 1, bound: healedBound });
           return;
         }
 
@@ -4280,14 +4374,15 @@ const createCredentialManager = ({ folium, store }) => {
             const keys = {};
             for (const ep of matchedEndpoints) keys[ep] = parsed.raw;
             memVault = { keys, legacy: null };
-            await writeVaultToSecrets(memVault);
+            await writeVaultToSecrets(memVault, { ledger });
             return;
           }
 
           // Unbound pre-existing key (v1.1.0 / v2.0.0 upgrade): quarantine in `legacy`, NEVER auto-bind!
+          const initLedger = ledger ?? { v: 1, bound: {} };
           memVault = { keys: {}, legacy: parsed.raw };
-          await saveAuthLedger(ledger ?? { v: 1, bound: {} });
-          await writeVaultToSecrets(memVault);
+          await saveAuthLedger(initLedger);
+          await writeVaultToSecrets(memVault, { ledger: initLedger });
           return;
         }
 
@@ -4359,7 +4454,7 @@ const createCredentialManager = ({ folium, store }) => {
 
     // 2) Strict loopback local service (`localhost` / `127.0.0.1` / `[::1]`)
     if (norm.isLoopback) {
-      const autoKeylessAllowed = record?.mode === 'none' || (!hasLegacyKey && !hasOtherKeys);
+      const autoKeylessAllowed = record?.mode === 'none' || (!record && !hasLegacyKey && !hasOtherKeys);
       if (autoKeylessAllowed) {
         const info = {
           ok: true,
@@ -4472,12 +4567,25 @@ const createCredentialManager = ({ folium, store }) => {
 
   /** Handles external user edits to `{ key: 'apiKey', type: 'secret' }` in Folia Settings. */
   const onExternalSecretChanged = async (rawBaseUrl) => {
-    if (selfWriteDepth > 0) return false;
     await init();
     const raw = (await folium?.secrets?.get?.('apiKey')) ?? null;
+    // [P1-2] Content-snapshot echo deduplication across Electron dual-channel async IPC
+    if (raw === lastSelfWrittenRaw) {
+      if (raw === null) {
+        if (pendingNullEchoes > 0) {
+          pendingNullEchoes -= 1;
+          return false;
+        }
+      } else {
+        return false;
+      }
+    }
+    pendingNullEchoes = 0;
+
     const parsed = parseRawSecretSlot(raw);
     if (parsed.isVault) {
       memVault = { keys: parsed.keys, legacy: parsed.legacy };
+      lastSelfWrittenRaw = raw;
       await inspectEndpoint(rawBaseUrl);
       return true;
     }
@@ -4485,18 +4593,18 @@ const createCredentialManager = ({ folium, store }) => {
     const ledger = (await loadAuthLedger()) ?? { v: 1, bound: {} };
     const norm = normalizeServiceEndpoint(rawBaseUrl);
 
+    // [P1-1] Native Folia Settings "清除" button clears the entire single secret slot without writing residual envelope back!
     if (!parsed.raw) {
-      memVault.legacy = null;
-      if (norm.ok) {
-        delete memVault.keys[norm.endpointKey];
-        if (norm.isLoopback) {
-          ledger.bound[norm.endpointKey] = { mode: 'none', at: Date.now() };
-        } else {
-          delete ledger.bound[norm.endpointKey];
-        }
+      memVault = { keys: {}, legacy: null };
+      for (const [ep, meta] of Object.entries(ledger.bound ?? {})) {
+        if (meta?.mode === 'key') delete ledger.bound[ep];
       }
       await saveAuthLedger(ledger);
-      await writeVaultToSecrets(memVault);
+      if (raw !== null) {
+        await writeVaultToSecrets(memVault, { ledger });
+      } else {
+        lastSelfWrittenRaw = null;
+      }
       await inspectEndpoint(rawBaseUrl);
       return true;
     }
@@ -4505,11 +4613,23 @@ const createCredentialManager = ({ folium, store }) => {
       memVault.keys[norm.endpointKey] = parsed.raw;
       memVault.legacy = null;
       ledger.bound[norm.endpointKey] = { mode: 'key', fp: keyFingerprint(parsed.raw), at: Date.now() };
-    } else {
-      memVault.legacy = parsed.raw;
+      await saveAuthLedger(ledger);
+      await writeVaultToSecrets(memVault, { ledger, protectEndpointKey: norm.endpointKey });
+      await inspectEndpoint(rawBaseUrl);
+      return true;
     }
-    await saveAuthLedger(ledger);
-    await writeVaultToSecrets(memVault);
+
+    if (norm.code === 'no-config') {
+      memVault.legacy = parsed.raw;
+      await saveAuthLedger(ledger);
+      await writeVaultToSecrets(memVault, { ledger });
+      await inspectEndpoint(rawBaseUrl);
+      return true;
+    }
+
+    // [P1-1] Reject absorbing secrets under `insecure-url` or `invalid-url`:
+    // never pollute `vault.legacy`, and restore the secret slot to the prior clean `memVault`!
+    await writeVaultToSecrets(memVault, { ledger });
     await inspectEndpoint(rawBaseUrl);
     return true;
   };
@@ -4525,7 +4645,7 @@ const createCredentialManager = ({ folium, store }) => {
     memVault.legacy = null;
     ledger.bound[norm.endpointKey] = { mode: 'key', fp: keyFingerprint(trimmed), at: Date.now() };
     await saveAuthLedger(ledger);
-    await writeVaultToSecrets(memVault);
+    await writeVaultToSecrets(memVault, { ledger, protectEndpointKey: norm.endpointKey });
     return inspectEndpoint(rawBaseUrl);
   };
 
@@ -4540,7 +4660,7 @@ const createCredentialManager = ({ folium, store }) => {
     memVault.legacy = null;
     ledger.bound[norm.endpointKey] = { mode: 'key', fp: keyFingerprint(candidate), at: Date.now() };
     await saveAuthLedger(ledger);
-    await writeVaultToSecrets(memVault);
+    await writeVaultToSecrets(memVault, { ledger, protectEndpointKey: norm.endpointKey });
     return inspectEndpoint(rawBaseUrl);
   };
 
@@ -4553,14 +4673,20 @@ const createCredentialManager = ({ folium, store }) => {
     delete memVault.keys[norm.endpointKey];
     ledger.bound[norm.endpointKey] = { mode: 'none', at: Date.now() };
     await saveAuthLedger(ledger);
-    await writeVaultToSecrets(memVault);
+    await writeVaultToSecrets(memVault, { ledger });
     return inspectEndpoint(rawBaseUrl);
   };
 
   const clearUnboundKey = async (rawBaseUrl) => {
     await init();
     memVault.legacy = null;
-    await writeVaultToSecrets(memVault);
+    const norm = normalizeServiceEndpoint(rawBaseUrl);
+    const ledger = (await loadAuthLedger()) ?? { v: 1, bound: {} };
+    if (norm.ok && norm.isLoopback && !ledger.bound?.[norm.endpointKey]) {
+      ledger.bound[norm.endpointKey] = { mode: 'pending', at: Date.now() };
+      await saveAuthLedger(ledger);
+    }
+    await writeVaultToSecrets(memVault, { ledger });
     return inspectEndpoint(rawBaseUrl);
   };
 
@@ -4644,6 +4770,38 @@ const VALID_INTENSITIES = ['calm', 'normal', 'chaotic'];
 const SETUP_PAUSE_PHASES = ['no-key', 'no-config', 'auth-pending', 'insecure-url', 'invalid-url'];
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const abortErr = () => Object.assign(new Error('请求已取消'), { name: 'AbortError', aborted: true });
+const raceSleep = (ms, signal) => new Promise((resolve) => {
+  if (!signal) {
+    setTimeout(resolve, ms);
+    return;
+  }
+  if (signal.aborted) {
+    resolve();
+    return;
+  }
+  const onAbort = () => {
+    clearTimeout(timer);
+    resolve();
+  };
+  const timer = setTimeout(() => {
+    signal.removeEventListener?.('abort', onAbort);
+    resolve();
+  }, ms);
+  signal.addEventListener?.('abort', onAbort, { once: true });
+});
+const raceAbort = (promise, signal) => {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(abortErr());
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(abortErr());
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (val) => { signal.removeEventListener('abort', onAbort); resolve(val); },
+      (err) => { signal.removeEventListener('abort', onAbort); reject(err); },
+    );
+  });
+};
 
 const isSafeMoment = (lines, pos) => {
   const timed = (Array.isArray(lines) ? lines : [])
@@ -4693,6 +4851,7 @@ const createDirector = ({
   let manualTuneAbort = null;
   let decideAbort = null;
   let prepareAbort = null;
+  let describeAbort = null;
   let disposed = false;
   let themeReady = false;
   let pendingIntensity = null; // { key, value }
@@ -4877,6 +5036,17 @@ const createDirector = ({
 
   // ------------------------------------------------------------ silent mod description
 
+  const abortCurrentDecision = () => {
+    decideAbort?.abort();
+    decideAbort = null;
+    busy = null;
+  };
+
+  const abortDescribeMods = () => {
+    describeAbort?.abort();
+    describeAbort = null;
+  };
+
   const redescribeMods = async ({ force = false, silent = false } = {}) => {
     if (describingMods || disposed) return '正在认识模组中…';
     const liveModes = syncCatalogModes();
@@ -4884,29 +5054,36 @@ const createDirector = ({
     const unknown = catalog.listUnprofiledModes(liveModes);
     if (unknown.length === 0) return '当前安装的模组都已认识';
 
+    abortDescribeMods();
+    const controller = new AbortController();
+    describeAbort = controller;
     describingMods = true;
     emit();
     let recognized = 0;
     try {
       for (let i = 0; i < unknown.length; i += DESCRIBE_BATCH_SIZE) {
-        if (disposed) break;
+        if (disposed || controller.signal.aborted) break;
         const batch = unknown.slice(i, i + DESCRIBE_BATCH_SIZE);
         const prompt = catalog.buildDescribePrompt(batch);
         const { json } = await callModelMessages(null, [
           { role: 'system', content: prompt.system },
           { role: 'user', content: prompt.user },
-        ]);
+        ], controller.signal);
+        if (controller.signal.aborted) break;
         const parsed = catalog.parseDescribeResponse(json, batch);
         recognized += Object.keys(parsed).length;
         if (Object.keys(parsed).length > 0) await catalog.saveGeneratedProfiles(parsed);
       }
+      if (controller.signal.aborted) return null;
       if (current?.brief) current.ranked = rankForPanel(current.brief, current.audioFp, current.priorRecent);
       return `已认识 ${recognized} 个新模组`;
     } catch (error) {
-      if (!silent) throw error;
+      const isAbort = controller.signal.aborted || error?.aborted || error?.name === 'AbortError';
+      if (!silent && !isAbort) throw error;
       log?.info?.('后台静默认识新模组跳过', { message: String(error?.message ?? error) });
       return null;
     } finally {
+      if (describeAbort === controller) describeAbort = null;
       describingMods = false;
       emit();
     }
@@ -4923,23 +5100,29 @@ const createDirector = ({
 
   // ------------------------------------------------------------ lyrics & ranking helpers
 
-  const lyricsFor = async (song, key, gen) => {
+  const lyricsFor = async (song, key, gen, signal = null) => {
     const until = performance.now() + LYRICS_WAIT_MS;
     while (performance.now() < until) {
+      if (signal?.aborted) throw abortErr();
       if (gen !== generation || disposed) return null;
       if (lastLyrics.key === key) return lastLyrics.lines;
-      await sleep(120);
+      await raceSleep(120, signal);
     }
+    if (signal?.aborted) throw abortErr();
+    if (gen !== generation || disposed) return null;
     if (lastLyrics.key === key) return lastLyrics.lines;
     if (songKeyOf(folium.playback.getState().song) === key) {
       const onScreen = folium.lyrics.getLines();
       if (onScreen.length > 0) return onScreen;
     }
     if (song?.ref && typeof folium.omni?.getLyrics === 'function') {
+      if (signal?.aborted) throw abortErr();
       try {
-        const fetched = await folium.omni.getLyrics(song);
-        if (fetched.lines.length > 0) return fetched.lines;
+        const fetched = await raceAbort(folium.omni.getLyrics(song), signal);
+        if (signal?.aborted) throw abortErr();
+        if (fetched?.lines?.length > 0) return fetched.lines;
       } catch (error) {
+        if (error?.name === 'AbortError' || error?.aborted || signal?.aborted) throw abortErr();
         log?.info?.('在线歌词也拿不到，按无歌词处理', { message: String(error?.code ?? error?.message ?? error) });
       }
     }
@@ -5565,7 +5748,7 @@ const createDirector = ({
   };
 
   const runDecision = (gen, options = {}) => {
-    decideAbort?.abort();
+    abortCurrentDecision();
     const controller = new AbortController();
     decideAbort = controller;
     const target = current;
@@ -5577,7 +5760,7 @@ const createDirector = ({
       const entry = (await store.getSong(key)) ?? {};
       let lines = [];
       if (!entry.b || options.rebrief) {
-        lines = await lyricsFor(song, key, gen);
+        lines = await lyricsFor(song, key, gen, controller.signal);
         if (lines === null) return null;
       } else {
         lines = lastLyrics.key === key ? lastLyrics.lines : folium.lyrics.getLines();
@@ -5644,7 +5827,7 @@ const createDirector = ({
     }
 
     if (settleTimer) settleSwitch(current).catch(() => {});
-    decideAbort?.abort();
+    abortCurrentDecision();
     manualTuneAbort?.abort();
     prepareAbort?.abort();
     prepareAbort = null;
@@ -5861,7 +6044,7 @@ const createDirector = ({
     const prevMode = host.getMode();
 
     applyToken += 1;
-    decideAbort?.abort();
+    abortCurrentDecision();
     manualTuneAbort?.abort();
     manualTuneEpoch += 1;
     const myEpoch = manualTuneEpoch;
@@ -6023,7 +6206,8 @@ const createDirector = ({
     applyToken += 1;
     manualTuneEpoch += 1;
     pendingIntensity = null;
-    decideAbort?.abort();
+    abortCurrentDecision();
+    abortDescribeMods();
     manualTuneAbort?.abort();
     prepareAbort?.abort();
     clearTimeout(prepareTimer);
@@ -6037,7 +6221,8 @@ const createDirector = ({
     const nextEpKey = info.endpointKey ?? `invalid:${rawBaseUrl}`;
 
     if (lastObservedEndpointKey !== null && nextEpKey !== lastObservedEndpointKey) {
-      decideAbort?.abort();
+      abortCurrentDecision();
+      abortDescribeMods();
       prepareAbort?.abort();
       prepareAbort = null;
       manualTuneAbort?.abort();
@@ -6048,6 +6233,8 @@ const createDirector = ({
     lastObservedEndpointKey = nextEpKey;
 
     if (!info.readyForAuto) {
+      abortCurrentDecision();
+      abortDescribeMods();
       clearTimeout(prepareTimer);
       prepareAbort?.abort();
       prepareAbort = null;

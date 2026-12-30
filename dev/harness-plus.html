@@ -656,6 +656,22 @@ check('v2.0.1 无密钥本机回环：确认本机无密钥模式后放行 127.0
   && localReqs.length >= 2
   && localReqs.every((r) => !('Authorization' in r.headers) && !r.raw.includes('sk-test-20-key')));
 
+settingsValues.provider = 'custom';
+settingsValues.baseUrl = '127.0.0.1:11434/v1';
+settingsListeners.forEach((fn) => fn());
+await sleep(30);
+const bareLoopRes = await registered.commands.find((c) => c.id === 'test').run();
+settingsValues.baseUrl = 'my-proxy.example.com:8443/v1';
+settingsListeners.forEach((fn) => fn());
+await sleep(30);
+const hostPortUnboundRes = await registered.commands.find((c) => c.id === 'test').run();
+await folium.secrets.set('apiKey', null);
+await sleep(40);
+check('v2.0.1 二轮盲审加固：无协议本机地址提示补协议、无协议远端带端口自动补 HTTPS、原生设置清除彻底清空不弹回',
+  /http:\/\/|https:\/\//.test(bareLoopRes)
+  && /尚未绑定/.test(hostPortUnboundRes)
+  && !secrets.has('apiKey'));
+
 check('安全与洁净度：全程零访问 folium.internals，mod-data 零明文密钥，面板无任何工程黑话',
   !internalsTouched
   && !JSON.stringify([...storage.entries()]).includes('sk-test-20-key')
