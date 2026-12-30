@@ -1,4 +1,4 @@
-// Dual-core AI lyric stage director state machine (v2.0.0):
+// Dual-core AI lyric stage director state machine (v2.0.1):
 //   - Line-boundary `isSafeMoment` + 8s forced timeout fallback + `applyToken`
 //     decoupled from global `busy` (waiting for a gap never blocks buttons or prefetch).
 //   - Minimalist 3-state remembered-song anti-repeat routing (`locked` / preferred /
@@ -20,7 +20,8 @@ import { readHostAnalysis, createAudioProbe, detectContradiction, summarizeAudio
 import { parseLegacyData, pickAndReadLegacyFile, mergeLegacyIntoStore } from './import.mjs';
 import { chatJson, testConnection } from './llm.mjs';
 import { addFeedback, briefPrint, describeItem, emptyTaste, normalizeTaste, similarExamples, tasteBias, tasteSummary } from './taste.mjs';
-import { baseUrlFor, isLocalUrl, thinkingMethodFor, THINKING_OFF } from './providers.mjs';
+import { baseUrlFor, isLocalUrl, normalizeServiceEndpoint, thinkingMethodFor, THINKING_OFF } from './providers.mjs';
+import { createCredentialManager } from './credentials.mjs';
 
 const LYRICS_WAIT_MS = 5000;
 const DEFAULT_MAX_SAFE_WAIT_MS = 8000;
@@ -30,6 +31,7 @@ const SAFE_POLL_MS = 120;
 const CACHED_PRICE_RATIO = 0.1;
 const DESCRIBE_BATCH_SIZE = 15;
 const VALID_INTENSITIES = ['calm', 'normal', 'chaotic'];
+const SETUP_PAUSE_PHASES = ['no-key', 'no-config', 'auth-pending', 'insecure-url', 'invalid-url'];
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -72,6 +74,8 @@ export const createDirector = ({
   const log = folium.log;
   const renderListeners = new Set();
   const catalog = modeCatalog ?? createModeCatalog(store);
+  const credentials = createCredentialManager({ folium, store });
+  let lastObservedEndpointKey = null;
 
   let generation = 0;
   let applyToken = 0;
@@ -214,24 +218,35 @@ export const createDirector = ({
     await store.set('stats', totals).catch(() => {});
   };
 
-  const endpoint = async () => {
+  const endpoint = async ({ allowEmptyModel = false, forManualTest = false } = {}) => {
     const values = settings();
-    const baseUrl = baseUrlFor(values);
-    if (!baseUrl) throw Object.assign(new Error('还没有选择服务商（设置 → 模组 → 花笺出品 · AI 歌词舞台总控）'), { code: 'no-config' });
-    if (!values.model) throw Object.assign(new Error('还没有填写模型名（可以先点“测试连接”看看有哪些）'), { code: 'no-config' });
-    const apiKey = (await folium.secrets.get('apiKey')) ?? '';
-    if (!apiKey && !isLocalUrl(baseUrl)) throw Object.assign(new Error('还没有填写 API 密钥（设置 → 模组 → 花笺出品 · AI 歌词舞台总控）'), { code: 'no-key' });
-    const method = thinkingMethodFor({ method: values.thinking, provider: values.provider, url: baseUrl });
-    const compatKey = `compat:${baseUrl}|${values.model}`;
+    const rawBaseUrl = baseUrlFor(values);
+    const norm = normalizeServiceEndpoint(rawBaseUrl);
+    if (!norm.ok) {
+      await credentials.inspectEndpoint(rawBaseUrl);
+      throw Object.assign(new Error(norm.reason), { code: norm.code });
+    }
+    if (!allowEmptyModel && !values.model) {
+      await credentials.inspectEndpoint(rawBaseUrl);
+      throw Object.assign(new Error('还没有填写模型名（可以先点“测试连接”看看有哪些）'), { code: 'no-config' });
+    }
+    const auth = await credentials.inspectEndpoint(rawBaseUrl, { forManualTest });
+    if (!auth.ok) {
+      throw Object.assign(new Error(auth.message), { code: auth.code });
+    }
+    const method = thinkingMethodFor({ method: values.thinking, provider: values.provider, url: norm.endpointKey });
+    const compatKey = `compat:${norm.endpointKey}|${values.model}`;
     return {
-      fetch: (url, init) => folium.net.fetch(url, init),
-      baseUrl,
-      apiKey,
+      fetch: credentials.createBoundFetch(norm, auth),
+      baseUrl: norm.requestBaseUrl,
+      apiKey: auth.apiKey,
+      boundEndpointKey: auth.boundEndpointKey,
+      authMode: auth.authMode,
       model: values.model,
       temperature: values.temperature,
       thinkingFields: THINKING_OFF[method] ?? {},
       compatKey,
-      compat: await store.getCompat(compatKey),
+      compat: values.model ? await store.getCompat(compatKey) : {},
     };
   };
 
@@ -837,6 +852,12 @@ export const createDirector = ({
       return;
     }
     if (!current || busy) return;
+    const authPreflight = await credentials.inspectEndpoint(baseUrlFor(values));
+    if (!authPreflight.readyForAuto || !values.model) {
+      next = null;
+      emit();
+      return;
+    }
     const song = nextSong();
     const key = songKeyOf(song);
     if (!song || key === current.key) {
@@ -940,6 +961,8 @@ export const createDirector = ({
     const target = current;
 
     const thinkingTask = (async () => {
+      // Fail-fast on unconfigured / unconfirmed / insecure endpoint BEFORE waiting for lyrics or calling omni!
+      await endpoint();
       const { song, key } = target;
       const entry = (await store.getSong(key)) ?? {};
       let lines = [];
@@ -982,7 +1005,7 @@ export const createDirector = ({
       .catch((error) => {
         if (error?.name === 'AbortError' || error?.aborted || gen !== generation) return;
         log?.warn?.('决策失败', { message: String(error?.message ?? error) });
-        setPhase(target, ['no-key', 'no-config'].includes(error?.code) ? error.code : 'error', String(error?.message ?? error));
+        setPhase(target, SETUP_PAUSE_PHASES.includes(error?.code) ? error.code : 'error', String(error?.message ?? error));
       });
   };
 
@@ -1397,6 +1420,50 @@ export const createDirector = ({
     clearTimeout(settleTimer);
   };
 
+  const refreshAuthAndReact = async () => {
+    if (disposed) return null;
+    const rawBaseUrl = baseUrlFor(settings());
+    const info = await credentials.inspectEndpoint(rawBaseUrl);
+    const nextEpKey = info.endpointKey ?? `invalid:${rawBaseUrl}`;
+
+    if (lastObservedEndpointKey !== null && nextEpKey !== lastObservedEndpointKey) {
+      decideAbort?.abort();
+      prepareAbort?.abort();
+      prepareAbort = null;
+      manualTuneAbort?.abort();
+      manualTuneEpoch += 1;
+      clearTimeout(prepareTimer);
+      next = null;
+    }
+    lastObservedEndpointKey = nextEpKey;
+
+    if (!info.readyForAuto) {
+      clearTimeout(prepareTimer);
+      prepareAbort?.abort();
+      prepareAbort = null;
+      next = null;
+      if (current && (!current.decision || SETUP_PAUSE_PHASES.includes(current.phase))) {
+        setPhase(current, info.code, info.message);
+      } else {
+        emit();
+      }
+      return info;
+    }
+
+    maybeBackgroundDescribeMods();
+    if (current && SETUP_PAUSE_PHASES.includes(current.phase) && !busy) {
+      if (settings().autoDecide) {
+        await runDecision(generation, {});
+      } else {
+        setPhase(current, 'idle', '接口与密钥已就绪');
+      }
+    } else {
+      prepareNext();
+      emit();
+    }
+    return info;
+  };
+
   return {
     modeCatalog: catalog,
     audioProbe: probe,
@@ -1406,6 +1473,10 @@ export const createDirector = ({
       return () => renderListeners.delete(fn);
     },
     start: async () => {
+      await credentials.init();
+      const initialRawBase = baseUrlFor(settings());
+      const initialInfo = await credentials.inspectEndpoint(initialRawBase);
+      lastObservedEndpointKey = initialInfo.endpointKey ?? `invalid:${initialRawBase}`;
       totals = await store.getStats();
       recentModes = await store.getRecentModes();
       if (typeof store.getLastRecentSong === 'function') {
@@ -1419,7 +1490,7 @@ export const createDirector = ({
       const lines = folium.lyrics.getLines();
       const { song } = folium.playback.getState();
       if (song && lines.length > 0) lastLyrics = { key: songKeyOf(song), lines };
-      maybeBackgroundDescribeMods();
+      if (initialInfo.readyForAuto) maybeBackgroundDescribeMods();
       await onSong(song);
     },
     stop,
@@ -1430,23 +1501,47 @@ export const createDirector = ({
     onModeChanged,
     onAnimationIntensityChanged,
     onQueueChanged: () => prepareNext(),
-    onSetupChanged: () => {
-      maybeBackgroundDescribeMods();
-      if (['no-key', 'no-config'].includes(current?.phase) && !busy) runDecision(generation, {});
+    onSetupChanged: () => refreshAuthAndReact().catch((error) => log?.warn?.('设置刷新出错', { message: String(error?.message ?? error) })),
+    onSecretChanged: () => (async () => {
+      const changed = await credentials.onExternalSecretChanged(baseUrlFor(settings()));
+      if (changed) await refreshAuthAndReact();
+    })().catch((error) => log?.warn?.('密钥刷新出错', { message: String(error?.message ?? error) })),
+    saveEndpointApiKey: async (newKey) => {
+      await credentials.saveKeyForEndpoint(baseUrlFor(settings()), newKey);
+      await refreshAuthAndReact();
+      return '密钥已加密保存并绑定到当前服务地址';
+    },
+    confirmLegacyKeyForCurrentEndpoint: async () => {
+      await credentials.confirmLegacyKeyForEndpoint(baseUrlFor(settings()));
+      await refreshAuthAndReact();
+      return '已确认旧密钥归属当前服务地址，自动决策已恢复';
+    },
+    confirmKeylessLocalEndpoint: async () => {
+      await credentials.confirmKeylessLocalEndpoint(baseUrlFor(settings()));
+      await refreshAuthAndReact();
+      return '已启用本机无密钥模式（不会携带任何旧密钥），自动决策已恢复';
+    },
+    clearUnboundKey: async () => {
+      await credentials.clearUnboundKey(baseUrlFor(settings()));
+      await refreshAuthAndReact();
+      return '已清空待确认的旧密钥';
     },
     testConnection: async () => {
-      const config = await endpoint().catch((error) => {
-        if (error?.code === 'no-config' && !settings().model && baseUrlFor(settings())) return null;
-        throw error;
-      });
-      const values = settings();
-      const report = await testConnection(config ?? {
-        fetch: (url, init) => folium.net.fetch(url, init),
-        baseUrl: baseUrlFor(values),
-        apiKey: (await folium.secrets.get('apiKey')) ?? '',
-        model: '',
-      });
-      if (config && report.chat) await rememberCompat(config, report.chat.compat);
+      let config;
+      try {
+        config = await endpoint({ allowEmptyModel: true, forManualTest: true });
+      } catch (error) {
+        const msg = String(error?.message ?? error);
+        return {
+          models: null,
+          modelsError: msg,
+          modelListed: null,
+          chat: null,
+          chatError: settings().model ? msg : null,
+        };
+      }
+      const report = await testConnection(config);
+      if (config.model && report.chat) await rememberCompat(config, report.chat.compat);
       return report;
     },
     decideNow,
@@ -1496,6 +1591,7 @@ export const createDirector = ({
         beat: host.beatMode(),
         intensity: host.getAnimationIntensity(),
         intensitySupported: host.capabilities().animationIntensity,
+        auth: credentials.getCachedStatus(),
         casting,
         modes,
       };

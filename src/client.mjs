@@ -19,13 +19,13 @@ const SETTINGS = [
     description: T('任何兼容 OpenAI 接口的服务都能用；列表里没有的选“自定义”并填接口地址', 'Any OpenAI-compatible API works; pick "custom" for others'),
     defaultValue: 'custom', options: PROVIDER_OPTIONS },
   { key: 'baseUrl', type: 'text', group: T('接口', 'API'), label: T('接口地址', 'API base URL'),
-    description: T('选了服务商可以留空；填了就以这里为准。例如 https://api.example.com/v1', 'Leave empty to use the provider preset'),
+    description: T('选了服务商可以留空；填了就以这里为准。仅支持 https:// 或本机回环 http://localhost / 127.0.0.1 / [::1]', 'Leave empty to use preset; HTTPS or local loopback HTTP only'),
     defaultValue: '', placeholder: 'https://api.example.com/v1' },
   { key: 'model', type: 'text', group: T('接口', 'API'), label: T('模型', 'Model'),
     description: T('填服务商给的模型名；不确定就先点面板里的“测试连接”看可用列表。推荐便宜、快、不带思考的模型', 'The model id from your provider; "Test connection" lists them'),
     defaultValue: '', placeholder: 'gpt-4o-mini / deepseek-chat / qwen-plus …' },
   { key: 'apiKey', type: 'secret', group: T('接口', 'API'), label: T('API 密钥', 'API key'),
-    description: T('由 Folia 加密保存。本机模型（Ollama、LM Studio）可以不填', 'Stored encrypted by Folia; not needed for local servers') },
+    description: T('由 Folia 加密保存，并按规范化接口地址独立绑定（切换服务商或切到本机服务时旧密钥绝不外发）。本机 Ollama / LM Studio 可留空', 'Encrypted by Folia and bound per normalized endpoint; never sent to other endpoints or local servers') },
   { key: 'thinking', type: 'select', group: T('接口', 'API'), label: T('关闭“思考”', 'Turn reasoning off'),
     description: T('很多模型默认先“思考”，费用翻 2–3 倍、耗时 20–60 秒，这个任务用不上。“自动”按服务商选择关闭方式；面板提示“模型在思考”时再手动换一种', 'Reasoning costs 2-3x and is not needed here'),
     defaultValue: 'auto', options: [
@@ -129,11 +129,10 @@ export default async function activate(folium) {
   folium.events.on('playback.loopModeChanged', () => director.onQueueChanged());
 
   folium.secrets.subscribe((key) => {
-    if (key === 'apiKey') director.onSetupChanged();
+    if (key === 'apiKey') director.onSecretChanged();
   });
   section.settings.onChange(() => {
     director.onSetupChanged();
-    director.onQueueChanged();
     syncEvalCommand();
   });
 

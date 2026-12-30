@@ -2,7 +2,7 @@
   "folium": 2,
   "id": "lyric-ai-director-plus",
   "name": "花笺出品 · AI 歌词舞台总控",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "author": "wittyfunn（基于 duoduo1232/lyric-ai-director，MIT）",
   "description": "花笺作者出品、面向 Folia 0.8（Folium 2）的听感双核歌词舞台总控（原「AI 歌词动画导演 Plus」2.0 更名升级，老用户原地无缝衔接）。读懂整首歌词结构并叠加双层本地音频感知（只读宿主节拍缓存 + 零画面开销实时能量探针与听后校准，绝不上传音频），统管 20 内置与全部第三方歌词模组。内置动静×悲喜双轴硬护栏、近期冷却与「1 主 1 备」防连撞，告别撞车与丧词快歌误判；联动参数、分部鼓点与全局动效强度，支持选角室偏好、单曲锁定及旧记忆导入。兼容 OpenAI 接口与本机模型，用量透明。（基于 duoduo1232/lyric-ai-director，MIT）",
   "repository": "https://github.com/wittyfunn/lyric-ai-director-plus",

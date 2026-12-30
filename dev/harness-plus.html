@@ -169,7 +169,9 @@ let legacyFileContent = null;
 
 const storage = new Map();
 const secrets = new Map([['apiKey', 'sk-test-20-key']]);
+const secretListeners = [];
 const calls = [];
+const allNetRequests = [];
 let briefReply = {
   summary: '雨夜窗边的思念', pace: 'static', valence: 'melancholic',
   mood: ['伤感', '克制'], tags: ['抒情', '伤感', '夜晚', '独白'],
@@ -264,11 +266,21 @@ const folium = {
     delete: async (k) => { storage.delete(k); },
     keys: async () => [...storage.keys()],
   },
-  secrets: { get: async (k) => secrets.get(k) ?? null, has: async (k) => secrets.has(k), set: async () => {}, subscribe: () => () => {} },
+  secrets: {
+    get: async (k) => secrets.get(k) ?? null,
+    has: async (k) => secrets.has(k),
+    set: async (k, v) => {
+      if (v === null || v === undefined || v === '') secrets.delete(k);
+      else secrets.set(k, String(v));
+      secretListeners.forEach((fn) => fn(k));
+    },
+    subscribe: (fn) => { secretListeners.push(fn); return () => {}; },
+  },
   net: {
     fetch: async (url, init) => {
       if ('signal' in (init ?? {})) throw new TypeError('invalid-arguments: signal is not allowed in FoliumFetchInit');
       structuredClone(init); // [P0-1] Electron IPC structured clone guard
+      allNetRequests.push({ url, headers: structuredClone(init?.headers ?? {}), raw: JSON.stringify(init ?? {}) });
       if (url.endsWith('/models')) {
         const data = { data: [{ id: 'deepseek-chat' }] };
         return { ok: true, status: 200, statusText: 'OK', headers: {}, text: () => JSON.stringify(data), json: () => data };
@@ -352,13 +364,22 @@ emit('lyrics.loaded', { song: song0, lines: currentLines });
 await sleep(120);
 check('全新安装：未选服务商时显示引导且不发请求', calls.length === 0 && document.getElementById('panel').textContent.includes('第一次使用'));
 
-// Configure provider -> background describeMods + test connection
+// Configure provider -> v2.0.1 legacy unbound secret MUST pause until explicit user confirmation!
 settingsValues.provider = 'deepseek';
 settingsValues.model = 'deepseek-chat';
 settingsListeners.forEach((fn) => fn());
-const testRes = await registered.commands.find((c) => c.id === 'test').run();
-check('测试连接：正常拉取模型并完成 JSON 对话', /连接正常/.test(testRes), testRes);
+await sleep(60);
+const unconfirmedTestRes = await registered.commands.find((c) => c.id === 'test').run();
+check('v2.0.1 旧密钥升级保护：未绑定旧密钥时暂停自动请求与测试连接（0 外发），面板提示显式确认归属',
+  allNetRequests.length === 0
+  && /待确认|归属/.test(unconfirmedTestRes)
+  && document.getElementById('panel').textContent.includes('确认旧密钥归属此地址'));
+
+const confirmLegacyBtn = [...document.querySelectorAll('#panel button')].find((b) => b.textContent === '确认旧密钥归属此地址');
+confirmLegacyBtn?.click();
 await waitFor(() => storage.has('modeProfiles'), 2000);
+const testRes = await registered.commands.find((c) => c.id === 'test').run();
+check('测试连接：显式确认归属后正常拉取模型并完成 JSON 对话', /连接正常/.test(testRes), testRes);
 const aiModProfiles = JSON.parse(storage.get('modeProfiles') ?? '{}');
 check('后台静默认识新模组：自动为未知模组 mod:neon-rain:stage 生成画像并缓存', Boolean(aiModProfiles['mod:neon-rain:stage']));
 
@@ -602,8 +623,42 @@ check('按需懒快照恢复：精确还原初始模式 tilt、动效强度 norm
   && state.smartBeat.effects['nebbia.drizzleRide'].parts.rain === 1
   && (getTuningReads.claddagh ?? 0) === 0);
 
-check('安全与洁净度：全程零访问 folium.internals，面板无任何工程黑话',
+// 9. v2.0.1 Security E2E: provider switch pause, non-loopback HTTP block, and keyless loopback clean headers
+const reqCountBeforeSec = allNetRequests.length;
+settingsValues.provider = 'openai';
+settingsValues.baseUrl = '';
+settingsListeners.forEach((fn) => fn());
+await sleep(40);
+const openaiUnboundTest = await registered.commands.find((c) => c.id === 'test').run();
+settingsValues.provider = 'custom';
+settingsValues.baseUrl = 'http://api.example.com/v1';
+settingsListeners.forEach((fn) => fn());
+await sleep(40);
+const httpRemoteTest = await registered.commands.find((c) => c.id === 'test').run();
+check('v2.0.1 跨站与协议拦截：切服务商暂停且旧密钥零外发，非本机 HTTP 在测试连接与自动决策全链路拒绝',
+  allNetRequests.length === reqCountBeforeSec
+  && /尚未绑定/.test(openaiUnboundTest)
+  && /HTTPS/.test(httpRemoteTest));
+
+settingsValues.provider = 'custom';
+settingsValues.baseUrl = 'http://127.0.0.1:11434/v1';
+settingsListeners.forEach((fn) => fn());
+await sleep(50);
+const confirmLocalBtn = [...document.querySelectorAll('#panel button')].find((b) => b.textContent === '确认本机无密钥模式');
+confirmLocalBtn?.click();
+await sleep(40);
+const localIdxStart = allNetRequests.length;
+const localTestRes = await registered.commands.find((c) => c.id === 'test').run();
+const localReqs = allNetRequests.slice(localIdxStart);
+check('v2.0.1 无密钥本机回环：确认本机无密钥模式后放行 127.0.0.1 HTTP，且请求头零旧凭据残留',
+  Boolean(confirmLocalBtn)
+  && /连接正常/.test(localTestRes)
+  && localReqs.length >= 2
+  && localReqs.every((r) => !('Authorization' in r.headers) && !r.raw.includes('sk-test-20-key')));
+
+check('安全与洁净度：全程零访问 folium.internals，mod-data 零明文密钥，面板无任何工程黑话',
   !internalsTouched
+  && !JSON.stringify([...storage.entries()]).includes('sk-test-20-key')
   && !['软锁', '硬锁', 'altMode', 'recentModes', '分位', '冷却权重'].some((w) => document.getElementById('panel').textContent.includes(w)));
 
 dispose();

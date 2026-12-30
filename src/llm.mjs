@@ -1,9 +1,8 @@
 // OpenAI-compatible chat calls through `folium.net.fetch` (host-side, no CORS),
-// supporting adaptive optional-field negotiation (`reasoning_effort: 'none'` ->
-// `'low'` -> dropped, `max_tokens` -> `max_completion_tokens`, etc.) and
-// instant cancellation via `AbortSignal`.
+// enforcing strict HTTPS / loopback URL validation and execution-layer credential
+// binding checks before any packet leaves the mod.
 
-import { endpointUrl } from './providers.mjs';
+import { endpointUrl, normalizeServiceEndpoint } from './providers.mjs';
 
 const TIMEOUT_MS = 45000;
 const MAX_TOKENS = 1200;
@@ -64,9 +63,28 @@ const explainStatus = (status) => ({
   429: '请求太频繁或额度用完了',
 }[status] ?? (status >= 500 ? '服务商那边出错了，稍后再试' : ''));
 
-const headersFor = (apiKey) => ({
+/**
+ * Execution-layer defense-in-depth: verifies the target URL satisfies the strict
+ * HTTPS / loopback whitelist and ensures `apiKey` is NEVER attached unless its
+ * `boundEndpointKey` matches the normalized target endpoint.
+ */
+const resolveAuthorizedKey = ({ baseUrl, targetUrl, apiKey, boundEndpointKey, authMode }) => {
+  const targetNorm = normalizeServiceEndpoint(targetUrl || baseUrl);
+  if (!targetNorm.ok) {
+    throw Object.assign(new Error(targetNorm.reason), { code: targetNorm.code });
+  }
+  if (boundEndpointKey !== undefined) {
+    if (authMode === 'none' || !boundEndpointKey || boundEndpointKey !== targetNorm.endpointKey) {
+      if (targetNorm.isLoopback) return '';
+      throw Object.assign(new Error('服务地址已变更或旧密钥归属待确认，已拦截请求以防密钥外发'), { code: 'auth-pending' });
+    }
+  }
+  return String(apiKey ?? '');
+};
+
+const headersFor = (effectiveApiKey) => ({
   'Content-Type': 'application/json',
-  ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+  ...(effectiveApiKey ? { Authorization: `Bearer ${effectiveApiKey}` } : {}),
 });
 
 const bodyFor = ({ model, temperature, thinkingFields, messages, system, user }, compat) => {
@@ -112,6 +130,8 @@ export const chatJson = async ({
   fetch,
   baseUrl,
   apiKey,
+  boundEndpointKey = undefined,
+  authMode = undefined,
   model,
   temperature,
   thinkingFields = {},
@@ -125,6 +145,8 @@ export const chatJson = async ({
   const url = endpointUrl(baseUrl, 'chat/completions');
   if (!url) throw new Error('还没有选择服务商或填写接口地址');
   if (!model) throw new Error('还没有填写模型名');
+  const effectiveKey = resolveAuthorizedKey({ baseUrl, targetUrl: url, apiKey, boundEndpointKey, authMode });
+
   let compat = { drop: [], ...start };
   const started = performance.now();
 
@@ -135,14 +157,14 @@ export const chatJson = async ({
     try {
       const reqInit = {
         method: 'POST',
-        headers: headersFor(apiKey),
+        headers: headersFor(effectiveKey),
         body: JSON.stringify(body),
         timeoutMs: TIMEOUT_MS,
       };
       response = await raceWithSignal(fetch(url, reqInit), signal);
     } catch (error) {
       if (error?.name === 'AbortError' || error?.aborted || signal?.aborted) throw abortError();
-      throw new Error(`连不上接口：${redact(error?.message ?? error, apiKey)}`);
+      throw new Error(`连不上接口：${redact(error?.message ?? error, effectiveKey)}`);
     }
     if (response.ok) {
       let data;
@@ -170,7 +192,7 @@ export const chatJson = async ({
     }
     const errorText = (() => {
       try {
-        return redact(response.text(), apiKey);
+        return redact(response.text(), effectiveKey);
       } catch {
         return '';
       }
@@ -186,10 +208,11 @@ export const chatJson = async ({
   throw new Error('接口一直拒绝请求，换个模型试试');
 };
 
-export const listModels = async ({ fetch, baseUrl, apiKey }) => {
+export const listModels = async ({ fetch, baseUrl, apiKey, boundEndpointKey = undefined, authMode = undefined }) => {
   const url = endpointUrl(baseUrl, 'models');
   if (!url) throw new Error('还没有选择服务商或填写接口地址');
-  const response = await fetch(url, { method: 'GET', headers: headersFor(apiKey), timeoutMs: 15000 });
+  const effectiveKey = resolveAuthorizedKey({ baseUrl, targetUrl: url, apiKey, boundEndpointKey, authMode });
+  const response = await fetch(url, { method: 'GET', headers: headersFor(effectiveKey), timeoutMs: 15000 });
   if (!response.ok) {
     const hint = explainStatus(response.status);
     throw new Error(`获取模型列表失败 ${response.status}${hint ? `（${hint}）` : ''}`);
@@ -201,17 +224,17 @@ export const listModels = async ({ fetch, baseUrl, apiKey }) => {
 
 const PING_SYSTEM = '只输出一个 JSON 对象：{"ok": true, "word": "一个描述夜晚的中文词"}';
 
-export const testConnection = async ({ fetch, baseUrl, apiKey, model, thinkingFields, compat }) => {
+export const testConnection = async ({ fetch, baseUrl, apiKey, boundEndpointKey = undefined, authMode = undefined, model, thinkingFields, compat }) => {
   const report = { models: null, modelsError: null, modelListed: null, chat: null, chatError: null };
   try {
-    report.models = await listModels({ fetch, baseUrl, apiKey });
+    report.models = await listModels({ fetch, baseUrl, apiKey, boundEndpointKey, authMode });
     report.modelListed = report.models.length === 0 ? null : report.models.includes(model);
   } catch (error) {
     report.modelsError = String(error?.message ?? error);
   }
   if (model) {
     try {
-      report.chat = await chatJson({ fetch, baseUrl, apiKey, model, temperature: 0.2, thinkingFields, system: PING_SYSTEM, user: '测试', compat });
+      report.chat = await chatJson({ fetch, baseUrl, apiKey, boundEndpointKey, authMode, model, temperature: 0.2, thinkingFields, system: PING_SYSTEM, user: '测试', compat });
     } catch (error) {
       report.chatError = String(error?.message ?? error);
     }

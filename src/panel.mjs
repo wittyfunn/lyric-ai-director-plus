@@ -1,4 +1,4 @@
-// Player panel tab ("舞台总控") — v2.0.0 plain-language UI & Casting Room.
+// Player panel tab ("舞台总控") — v2.0.1 plain-language UI & Casting Room.
 //   - Zero-drop click architecture: completely eliminates `ctx.every(1000)` polling;
 //     driven by `director.onRender` + `computeRenderSignature` diffing + module-level
 //     shared light poller active only during transient phases + pointer-hold deferral
@@ -57,6 +57,9 @@ const PHASES = {
   user: '你已手动切换',
   'no-key': '缺少密钥',
   'no-config': '还没设置好',
+  'auth-pending': '待确认密钥',
+  'insecure-url': '地址不安全',
+  'invalid-url': '地址格式有误',
   'waiting-prepare': '提前准备中',
   fetching: '取歌词中',
   ready: '已准备好',
@@ -239,8 +242,8 @@ const CSS = `
   .ad .cast-item .seg button.active.is-ban { background: color-mix(in srgb, #ef4444 20%, transparent); }
   .ad .cast-note-preview { font-size: 11.5px; opacity: 0.64; margin-top: 3px; overflow-wrap: anywhere; }
   .ad .cast-note { margin-top: 6px; display: flex; flex-direction: column; gap: 6px; }
-  .ad .cast-note .row input[type="text"] { flex: 1; min-width: 0; }
-  .ad input[type="text"], .ad select { font: inherit; font-size: 12px; padding: 4px 8px; border-radius: 5px;
+  .ad .cast-note .row input[type="text"], .ad .auth-card .row input[type="password"] { flex: 1; min-width: 0; }
+  .ad input[type="text"], .ad input[type="password"], .ad select { font: inherit; font-size: 12px; padding: 4px 8px; border-radius: 5px;
     border: 1px solid color-mix(in srgb, currentColor 26%, transparent); background: transparent; color: inherit; }
   @media (prefers-reduced-motion: reduce) { .ad button { transition: none; } }
 `;
@@ -266,6 +269,7 @@ export const mountPanel = (container, ctx, arg3, arg4 = null) => {
 
   const style = el('style', CSS);
   const root = el('div', '', 'ad');
+  const authBox = el('div');
   const view = el('div');
   const actions = el('div', '', 'actions-wrap');
   const result = el('div', '', 'muted');
@@ -277,7 +281,7 @@ export const mountPanel = (container, ctx, arg3, arg4 = null) => {
   const tasteBox = el('div');
   const evalBox = el('div');
 
-  root.append(view, actions, result, testOut, castingDetails, tasteBox, evalBox);
+  root.append(authBox, view, actions, result, testOut, castingDetails, tasteBox, evalBox);
   container.append(style, root);
 
   let disposed = false;
@@ -285,18 +289,23 @@ export const mountPanel = (container, ctx, arg3, arg4 = null) => {
   let pointerGuardTimer = null;
   let releaseFlushTimer = null;
   let focusOutTimer = null;
+  let authFocusOutTimer = null;
   let deferredRender = false;
   let lastSignature = '';
+  let lastAuthSignature = '';
   let lastCastingSignature = '';
   let expandedNoteModeId = null;
 
   const EDITABLE_CASTING_TAGS = new Set(['INPUT', 'TEXTAREA', 'SELECT']);
   const getActiveElement = () => container?.getRootNode?.()?.activeElement ?? doc?.activeElement ?? null;
-  const isEditingCastingInput = () => {
+  const isEditingInputIn = (box) => {
     const activeEl = getActiveElement();
     const tag = String(activeEl?.tagName ?? '').toUpperCase();
-    return Boolean(activeEl && EDITABLE_CASTING_TAGS.has(tag) && castingBody.contains?.(activeEl));
+    return Boolean(activeEl && EDITABLE_CASTING_TAGS.has(tag) && box.contains?.(activeEl));
   };
+  const isEditingCastingInput = () => isEditingInputIn(castingBody);
+  const isEditingAuthInput = () => isEditingInputIn(authBox);
+  const computeAuthSignature = (state) => JSON.stringify(state?.auth ?? null);
   const computeCastingSignature = (state) => JSON.stringify({
     dm: Boolean(state?.describingMods),
     cs: state?.casting,
@@ -510,6 +519,77 @@ export const mountPanel = (container, ctx, arg3, arg4 = null) => {
     evalOut.textContent = lines.filter(Boolean).join('\n');
   };
 
+  const renderAuthGuard = (state) => {
+    authBox.replaceChildren();
+    const auth = state?.auth;
+    if (!auth || auth.readyForAuto || auth.status === 'no-config') return;
+
+    if (auth.status === 'insecure-url' || auth.status === 'invalid-url') {
+      const card = el('div', '', 'guide auth-card');
+      card.append(
+        el('div', auth.message || '当前接口地址未通过安全校验，已暂停请求。', 'err'),
+      );
+      authBox.append(card);
+      return;
+    }
+
+    if (auth.status === 'auth-pending' || auth.status === 'no-key') {
+      const card = el('div', '', 'guide auth-card');
+      let titleText;
+      if (auth.isLoopback) {
+        titleText = '已切换到本机服务地址：已暂停自动请求与预取（旧密钥绝不发往本机服务）。';
+      } else if (auth.hasLegacyKey) {
+        titleText = '升级或切换地址后旧密钥归属待确认：已暂停自动请求与预取，请确认或重新填写密钥后恢复。';
+      } else if (auth.status === 'auth-pending') {
+        titleText = '服务地址已变更：当前地址尚未绑定密钥，已暂停自动请求与预取。';
+      } else {
+        titleText = '当前服务地址尚未绑定 API 密钥：';
+      }
+      card.append(el('div', titleText, auth.status === 'auth-pending' ? 'warn' : ''));
+      if (auth.endpointKey) {
+        card.append(el('div', `目标地址：${auth.endpointKey}`, 'muted'));
+      }
+
+      if (auth.isLoopback && typeof director.confirmKeylessLocalEndpoint === 'function') {
+        const localRow = el('div', '', 'row');
+        localRow.append(
+          button('确认本机无密钥模式', () => director.confirmKeylessLocalEndpoint(), 'btn-primary'),
+        );
+        if (auth.hasLegacyKey && typeof director.clearUnboundKey === 'function') {
+          localRow.append(button('清空旧密钥', () => director.clearUnboundKey(), 'btn-sub'));
+        }
+        card.append(localRow);
+      }
+
+      if (typeof director.saveEndpointApiKey === 'function') {
+        const keyInput = el('input');
+        keyInput.type = 'password';
+        keyInput.setAttribute('placeholder', auth.isLoopback ? '若本机服务需密钥可单独填写' : '填写并绑定到此地址的新密钥');
+        const saveKeyBtn = button(auth.isLoopback ? '保存本机密钥' : '保存并绑定密钥', async () => {
+          const val = keyInput.value;
+          keyInput.value = '';
+          return director.saveEndpointApiKey(val);
+        }, auth.isLoopback ? '' : 'btn-primary');
+        const inputRow = el('div', '', 'row');
+        inputRow.append(keyInput, saveKeyBtn);
+        card.append(inputRow);
+      }
+
+      if (!auth.isLoopback && auth.hasLegacyKey && typeof director.confirmLegacyKeyForCurrentEndpoint === 'function') {
+        const legacyRow = el('div', '', 'row');
+        legacyRow.append(
+          button('确认旧密钥归属此地址', () => director.confirmLegacyKeyForCurrentEndpoint()),
+        );
+        if (typeof director.clearUnboundKey === 'function') {
+          legacyRow.append(button('清空旧密钥', () => director.clearUnboundKey(), 'btn-sub'));
+        }
+        card.append(legacyRow);
+      }
+
+      authBox.append(card);
+    }
+  };
+
   const flushRender = () => {
     if (disposed) return;
     if (pointerHeld) {
@@ -526,6 +606,7 @@ export const mountPanel = (container, ctx, arg3, arg4 = null) => {
       tasteCount,
       evalDone: evalRun ? `${evalRun.running}:${evalRun.done}` : '',
     });
+    const authSig = computeAuthSignature(state);
     const castingSig = computeCastingSignature(state);
 
     const isTransient = TRANSIENT_PHASES.has(state.current?.phase)
@@ -535,8 +616,14 @@ export const mountPanel = (container, ctx, arg3, arg4 = null) => {
     syncSharedPoller(flushRender, isTransient);
 
     const mainChanged = sig !== lastSignature;
+    const authChanged = authSig !== lastAuthSignature;
     const castingChanged = castingSig !== lastCastingSignature;
-    if (!mainChanged && !castingChanged) return;
+    if (!mainChanged && !authChanged && !castingChanged) return;
+
+    if (authChanged && !isEditingAuthInput()) {
+      lastAuthSignature = authSig;
+      renderAuthGuard(state);
+    }
 
     const { current, next, totals, beat, intensity, modes = [] } = state;
     const modeName = (id) => labelForMode(id, modes);
@@ -577,7 +664,10 @@ export const mountPanel = (container, ctx, arg3, arg4 = null) => {
       view.append(statusRow);
 
       if (current.message) {
-        view.append(el('div', current.message, ['error', 'no-key', 'no-config'].includes(current.phase) ? 'err' : 'muted'));
+        const msgCls = ['error', 'no-key', 'no-config', 'insecure-url', 'invalid-url'].includes(current.phase)
+          ? 'err'
+          : (current.phase === 'auth-pending' ? 'warn' : 'muted');
+        view.append(el('div', current.message, msgCls));
       }
       if (current.thought) {
         view.append(el('div', '⚠ 这个模型在“思考”，更贵也更慢：到设置里换一种“关闭思考”的方式，或换个模型', 'warn'));
@@ -751,6 +841,18 @@ export const mountPanel = (container, ctx, arg3, arg4 = null) => {
     }
   };
 
+  authBox.addEventListener('focusout', () => {
+    if (authFocusOutTimer) clearTimeout(authFocusOutTimer);
+    authFocusOutTimer = setTimeout(() => {
+      authFocusOutTimer = null;
+      if (disposed) return;
+      if (!isEditingAuthInput()) {
+        flushRender();
+      }
+    }, 0);
+    authFocusOutTimer.unref?.();
+  });
+
   castingBody.addEventListener('focusout', () => {
     if (focusOutTimer) clearTimeout(focusOutTimer);
     focusOutTimer = setTimeout(() => {
@@ -816,6 +918,10 @@ export const mountPanel = (container, ctx, arg3, arg4 = null) => {
     if (focusOutTimer) {
       clearTimeout(focusOutTimer);
       focusOutTimer = null;
+    }
+    if (authFocusOutTimer) {
+      clearTimeout(authFocusOutTimer);
+      authFocusOutTimer = null;
     }
     unsubDirector?.();
   };

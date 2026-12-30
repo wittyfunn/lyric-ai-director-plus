@@ -17,7 +17,7 @@ import activateClient from '../src/client.mjs';
 import fs from 'node:fs';
 import { addFeedback, briefPrint, similarity, tasteBias, similarExamples, tasteSummary, describeItem, emptyTaste, TASTE_MAX } from '../src/taste.mjs';
 import { chatJson, listModels, usageOf } from '../src/llm.mjs';
-import { endpointUrl, thinkingMethodFor, baseUrlFor, isLocalUrl, THINKING_OFF, PROVIDERS } from '../src/providers.mjs';
+import { endpointUrl, thinkingMethodFor, baseUrlFor, isLocalUrl, normalizeServiceEndpoint, THINKING_OFF, PROVIDERS } from '../src/providers.mjs';
 
 let passed = 0;
 const pending = [];
@@ -1115,6 +1115,7 @@ test('Task 7: director timeout fallback, 3-state anti-repeat routing, rapid choo
   });
 
   // 1) Timeout fallback & busy decoupling: song stays mid-line, waits ~120ms (busy === false during wait!), then force-applies
+  await director.confirmLegacyKeyForCurrentEndpoint();
   await director.start();
   const waitStart = performance.now();
   while (hostState.mode !== 'partita' && performance.now() - waitStart < 1000) {
@@ -1718,6 +1719,7 @@ test('Blind Review Regression Suite: P0-1/P0-2, P1-1..P1-7, P2-1..P2-4 and mod.j
       userHint: '', currency: '¥', priceIn: 0, priceOut: 0,
     }),
   });
+  await bootDir.confirmLegacyKeyForCurrentEndpoint();
   await bootDir.start();
   assert.equal(hostSt.mode, 'nebbia');
   assert.equal((await bootStore.getSnapshot())?.intensity, undefined, 'must not snapshot fake pre-theme intensity during cold start');
@@ -2227,6 +2229,7 @@ test('Live Folia 0.8.4 Regressions: duplicate songChanged self-collision, restar
     prefetch: true, economy: false, userHint: '', currency: '¥', priceIn: 0, priceOut: 0,
   });
   const dir1 = createDirector({ folium: folium1, host: host1, store: store1, settings: settingsFn, userChangeGraceMs: 20, maxSafeWaitMs: 60 });
+  await dir1.confirmLegacyKeyForCurrentEndpoint();
   await dir1.start();
 
   // Wait until songPrev ('machi') is applied AND prepare() finishes prefetching songNext ('pendolo', alt 'sonnet')
@@ -2297,6 +2300,309 @@ test('Live Folia 0.8.4 Regressions: duplicate songChanged self-collision, restar
   assert.equal(dir2.getState().current?.phase, 'remembered', 'replaying an already-persisted song shows phase="remembered"');
   assert.deepEqual(await store2.getRecentModes(), ['pendolo', 'machi'], 'prior recent history preserved across reload');
   dir2.stop();
+});
+
+test('v2.0.1 Security Review (#495): strict HTTPS/loopback URL whitelist, per-endpoint key binding, keyless local safety & legacy key migration pause', async () => {
+  // 0) Deterministic endpoint normalization & strict protocol/loopback whitelist
+  assert.equal(typeof normalizeServiceEndpoint, 'function', 'normalizeServiceEndpoint must be exported');
+  const eqPreset = normalizeServiceEndpoint(PROVIDERS.openai.url);
+  const eqManual = normalizeServiceEndpoint('HTTPS://API.OPENAI.COM:443/v1/chat/completions/');
+  assert.equal(eqPreset.ok && eqManual.ok, true);
+  assert.equal(eqPreset.endpointKey, 'https://api.openai.com/v1');
+  assert.equal(eqManual.endpointKey, eqPreset.endpointKey, 'preset and equivalent custom URL normalize to identical binding key');
+
+  const diffPathA = normalizeServiceEndpoint('https://gw.example.com/team-a/v1?api-version=2#frag');
+  const diffPathB = normalizeServiceEndpoint('https://gw.example.com/team-b/v1');
+  assert.equal(diffPathA.endpointKey, 'https://gw.example.com/team-a/v1', 'query and hash stripped from binding key');
+  assert.notEqual(diffPathA.endpointKey, diffPathB.endpointKey, 'different base paths on same origin produce distinct binding keys');
+
+  for (const okLocal of ['http://127.0.0.1:11434/v1', 'http://localhost:1234/v1', 'http://[::1]:11434/v1', 'http://LOCALHOST:80/v1/']) {
+    const res = normalizeServiceEndpoint(okLocal);
+    assert.equal(res.ok && res.isLoopback, true, `loopback HTTP must be allowed: ${okLocal}`);
+  }
+
+  const badUrls = [
+    'http://api.example.com/v1',
+    'http://192.168.1.2:8080/v1',
+    'http://10.0.0.8:11434/v1',
+    'http://172.16.0.2:8000/v1',
+    'http://0.0.0.0:11434/v1',
+    'http://[::]:11434/v1',
+    'http://localhost.evil.com/v1',
+    'http://127.0.0.1.evil.com/v1',
+    'http://user:pass@127.0.0.1:11434/v1',
+    'https://token@api.example.com/v1',
+    'ftp://127.0.0.1:11434/v1',
+    '//api.example.com/v1',
+  ];
+  for (const bad of badUrls) {
+    const res = normalizeServiceEndpoint(bad);
+    assert.equal(res.ok, false, `must reject unsafe URL: ${bad}`);
+    assert.equal(isLocalUrl(bad), false, `isLocalUrl must reject: ${bad}`);
+    assert.throws(() => endpointUrl(bad, 'models'), `endpointUrl(models) must throw on: ${bad}`);
+    assert.throws(() => endpointUrl(bad, 'chat/completions'), `endpointUrl(chat) must throw on: ${bad}`);
+    let leakedCall = false;
+    await assert.rejects(
+      listModels({ fetch: async () => { leakedCall = true; throw new Error('should not fetch'); }, baseUrl: bad, apiKey: '' }),
+      `listModels must block before fetch: ${bad}`,
+    );
+    await assert.rejects(
+      chatJson({ fetch: async () => { leakedCall = true; throw new Error('should not fetch'); }, baseUrl: bad, apiKey: '', model: 'm', system: 's', user: 'u' }),
+      `chatJson must block before fetch: ${bad}`,
+    );
+    assert.equal(leakedCall, false, `zero network packets allowed on rejected URL: ${bad}`);
+  }
+
+  // Build full director harness with network spy for Scenarios 1, 2, 3, 4
+  const storageMap = new Map();
+  const storageApi = {
+    get: async (k) => (storageMap.has(k) ? structuredClone(storageMap.get(k)) : undefined),
+    set: async (k, v) => { storageMap.set(k, structuredClone(v)); },
+    delete: async (k) => { storageMap.delete(k); },
+  };
+  let secretSlot = 'sk-legacy-from-200'; // Scenario 4: pre-existing unbound secret from v1.1.0 / v2.0.0 upgrade!
+  const secretSubs = new Set();
+  const secretsApi = {
+    get: async (k) => (k === 'apiKey' ? secretSlot : null),
+    has: async (k) => k === 'apiKey' && Boolean(secretSlot),
+    set: async (k, v) => {
+      if (k !== 'apiKey') throw new Error(`secret-undeclared:${k}`);
+      secretSlot = v || null;
+      for (const fn of [...secretSubs]) fn('apiKey');
+    },
+    subscribe: (fn) => { secretSubs.add(fn); return () => secretSubs.delete(fn); },
+  };
+
+  const spyRequests = [];
+  const songA = { id: 's1', source: 'netease', title: '第一首歌', artist: '歌手甲', ref: 'ra' };
+  const songB = { id: 's2', source: 'netease', title: '第二首歌', artist: '歌手乙', ref: 'rb' };
+  const songC = { id: 's3', source: 'netease', title: '第三首歌', artist: '歌手丙', ref: 'rc' };
+  const songD = { id: 's4', source: 'netease', title: '第四首歌', artist: '歌手丁', ref: 'rd' };
+  const lines = [
+    { startTime: 2, endTime: 5, fullText: '夜色温柔海风吹拂', isChorus: false },
+    { startTime: 6, endTime: 9, fullText: '星光落在远方海岸', isChorus: true },
+  ];
+  let activeSong = songA;
+  let hostMode = 'classic';
+  const cfg = {
+    provider: 'deepseek',
+    baseUrl: '',
+    model: 'deepseek-chat',
+    thinking: 'none',
+    temperature: 0.2,
+    autoDecide: true,
+    applyParams: true,
+    beatFx: false,
+    adjustIntensity: true,
+    audioProbe: false,
+    describeMods: false,
+    learnTaste: false,
+    remember: true,
+    prefetch: true,
+    economy: false,
+    userHint: '',
+    currency: '¥',
+    priceIn: 0,
+    priceOut: 0,
+  };
+
+  const foliumMock = {
+    modId: 'lyric-ai-director-plus',
+    host: { folium: { major: 2, minor: 4 } },
+    log: { info() {}, warn() {}, error() {} },
+    ui: { toast() {}, openPlayerPanel() {} },
+    visualizer: {
+      listModes: () => [
+        { id: 'classic', label: '流光', kind: 'builtin', tuning: {}, beatEffects: [] },
+        { id: 'machi', label: '町景', kind: 'builtin', tuning: {}, beatEffects: [] },
+        { id: 'nebbia', label: '雾笺', kind: 'builtin', tuning: {}, beatEffects: [] },
+      ],
+      getMode: () => hostMode,
+      setMode: (m) => { hostMode = m; return { ok: true, mode: m }; },
+      getTuning: () => ({}),
+      setTuning: () => ({ ok: true, tuning: {}, ignored: [] }),
+      getBeatEffects: () => ({ smartBeat: 'off', effects: [] }),
+      setBeatEffects: () => ({ ok: true, state: { smartBeat: 'off', effects: [] }, ignored: [] }),
+      getAnimationIntensity: () => 'normal',
+      setAnimationIntensity: () => ({ ok: true, intensity: 'normal' }),
+    },
+    events: { on: () => () => {} },
+    playback: {
+      getState: () => ({ song: activeSong, position: 0, duration: 180, state: 'playing' }),
+      getLoopMode: () => 'off',
+      getQueue: ({ offset = 0 } = {}) => {
+        const list = [{ index: 0, song: songA }, { index: 1, song: songB }, { index: 2, song: songC }, { index: 3, song: songD }];
+        const curIdx = list.findIndex((x) => x.song.id === activeSong.id);
+        return { kind: 'queue', version: 'v1', length: list.length, currentIndex: curIdx, items: list.filter((x) => x.index >= offset) };
+      },
+    },
+    omni: { getLyrics: async () => ({ isPureMusic: false, lines }) },
+    lyrics: { getLines: () => lines, isPureMusicText: () => false },
+    storage: storageApi,
+    secrets: secretsApi,
+    net: {
+      fetch: async (url, init) => {
+        spyRequests.push({
+          url,
+          headers: structuredClone(init?.headers ?? {}),
+          rawInit: JSON.stringify(init ?? {}),
+        });
+        if (url.endsWith('/models')) {
+          const data = { data: [{ id: 'deepseek-chat' }, { id: 'gpt-4o-mini' }, { id: 'qwen3' }] };
+          return { ok: true, status: 200, json: () => data, text: () => JSON.stringify(data) };
+        }
+        const body = JSON.parse(init.body);
+        const sys = body.messages[0].content;
+        const reply = sys.includes('你是音乐分析师')
+          ? { summary: '海风夜晚', pace: 'medium', valence: 'neutral', mood: ['温柔'], tags: ['流行', '抒情'], energy: { overall: 0.45 }, visual: { motion: 0.4, density: 0.4, warmth: 0.6, space: 0.6, story: 0.7 }, known: false, confidence: 0.8 }
+          : { mode: 'machi', altMode: 'nebbia', animationIntensity: 'normal', params: {}, beatEffects: {}, reason: '贴合夜晚', confidence: 0.85 };
+        const data = { choices: [{ message: { content: JSON.stringify(reply) } }], usage: { prompt_tokens: 20, completion_tokens: 10 } };
+        return { ok: true, status: 200, json: () => data, text: () => JSON.stringify(data) };
+      },
+    },
+  };
+
+  const store = createStore(storageApi);
+  const host = createHostAdapter(foliumMock);
+  const dir = createDirector({ folium: foliumMock, host, store, settings: () => ({ ...cfg }), userChangeGraceMs: 15, maxSafeWaitMs: 40 });
+  const unsubSecret = secretsApi.subscribe((key) => { if (key === 'apiKey') dir.onSecretChanged?.(); });
+
+  // Scenario 4: Legacy migration on startup & song switch — unbound legacy `apiKey` MUST pause auto-decide & prefetch (0 requests!)
+  await dir.start();
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(spyRequests.length, 0, 'legacy unbound apiKey must NOT auto-fire on cold start');
+  assert.equal(dir.getState().current?.phase, 'auth-pending', 'phase must pause in auth-pending on unbound legacy key');
+
+  activeSong = songB;
+  dir.onLyricsLoaded(songB, lines);
+  await dir.onSongChanged(songB);
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(spyRequests.length, 0, 'switching song while legacy key is unconfirmed must send 0 requests and pause prefetch');
+  const unconfirmedTest = await dir.testConnection();
+  assert.equal(spyRequests.length, 0, 'testConnection on unconfirmed remote endpoint must NOT leak legacy key');
+  assert.ok(unconfirmedTest.modelsError, 'testConnection explains confirmation is required');
+
+  // Verify panel renders clear Chinese confirmation prompt & button without exposing secret
+  const { root: panelDom } = createMiniDom();
+  const unmountP = mountPanel(panelDom, { locale: 'zh-CN', onDispose: () => {} }, { director: dir, settings: () => ({ ...cfg }) });
+  assert.match(panelDom.textContent, /待确认|归属/, 'panel prompts user to confirm or re-enter key');
+  assert.equal(panelDom.textContent.includes('sk-legacy-from-200'), false, 'panel never leaks plaintext key');
+
+  // Explicit user confirmation binds legacy key ONLY to normalized `https://api.deepseek.com/v1` and resumes auto-decide!
+  await dir.confirmLegacyKeyForCurrentEndpoint();
+  for (let i = 0; i < 40 && hostMode !== 'machi'; i += 1) await new Promise((r) => setTimeout(r, 25));
+  assert.equal(hostMode, 'machi', 'explicit confirmation resumes automatic decision on bound endpoint');
+  assert.ok(spyRequests.length >= 2, 'bound requests sent to DeepSeek');
+  assert.ok(spyRequests.every((r) => r.url.startsWith('https://api.deepseek.com/v1/') && r.headers.Authorization === 'Bearer sk-legacy-from-200'));
+  // Ensure `mod-data.json` (`storageMap`) NEVER stores plaintext secret!
+  assert.equal(JSON.stringify([...storageMap.entries()]).includes('sk-legacy-from-200'), false, 'mod-data.json must never contain plaintext secret');
+
+  // Scenario 1: Switch provider (`deepseek` -> `openai`) -> auto-decide & prefetch pause, old DeepSeek key NEVER sent!
+  spyRequests.length = 0;
+  cfg.provider = 'openai';
+  cfg.model = 'gpt-4o-mini';
+  await dir.onSetupChanged();
+  activeSong = songC;
+  dir.onLyricsLoaded(songC, lines);
+  await dir.onSongChanged(songC);
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(spyRequests.length, 0, 'switching provider must immediately pause auto-decide and prefetch');
+  assert.equal(dir.getState().current?.phase, 'auth-pending');
+  const switchedTest = await dir.testConnection();
+  assert.equal(spyRequests.some((r) => r.rawInit.includes('sk-legacy-from-200')), false, 'old DeepSeek key never sent on OpenAI testConnection');
+  assert.equal(spyRequests.length, 0, 'unconfirmed remote provider makes 0 network calls');
+  assert.ok(switchedTest.modelsError);
+
+  // Bind a fresh OpenAI key via Folia Settings secret field (`secrets.set('apiKey', 'sk-openai-only')`)
+  await secretsApi.set('apiKey', 'sk-openai-only');
+  for (let i = 0; i < 40 && spyRequests.length < 2; i += 1) await new Promise((r) => setTimeout(r, 25));
+  assert.ok(spyRequests.length >= 2, 'entering new key for OpenAI resumes requests');
+  assert.ok(spyRequests.every((r) => r.url.startsWith('https://api.openai.com/v1/') && r.headers.Authorization === 'Bearer sk-openai-only'));
+
+  // Equivalent custom URL (`HTTPS://API.OPENAI.COM:443/v1/`) shares the exact normalized OpenAI binding!
+  spyRequests.length = 0;
+  cfg.provider = 'custom';
+  cfg.baseUrl = 'HTTPS://API.OPENAI.COM:443/v1/';
+  await dir.onSetupChanged();
+  const eqReport = await dir.testConnection();
+  assert.ok(eqReport.models && eqReport.chat, 'equivalent normalized URL reuses bound OpenAI key');
+  assert.ok(spyRequests.every((r) => r.headers.Authorization === 'Bearer sk-openai-only'));
+
+  // Scenario 2: Modify custom URL to a different host AND test non-loopback HTTP rejection across all paths!
+  spyRequests.length = 0;
+  cfg.baseUrl = 'https://other-proxy.example.com/v1';
+  await dir.onSetupChanged();
+  activeSong = songD;
+  dir.onLyricsLoaded(songD, lines);
+  await dir.onSongChanged(songD);
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(spyRequests.length, 0, 'changing custom baseUrl pauses auto-decide & prefetch');
+  const otherProxyTest = await dir.testConnection();
+  assert.equal(spyRequests.length, 0, 'changing custom baseUrl never sends previous key');
+  assert.ok(otherProxyTest.modelsError);
+
+  for (const unsafeCustom of ['http://api.example.com/v1', 'http://192.168.1.2:8080/v1', 'http://localhost.evil.com/v1', 'http://127.0.0.1.evil.com/v1']) {
+    spyRequests.length = 0;
+    cfg.baseUrl = unsafeCustom;
+    await dir.onSetupChanged();
+    await dir.onSongChanged({ id: `unsafe-${unsafeCustom}`, source: 'netease', title: '不安全地址测试', artist: 'X', ref: 'rx' });
+    await new Promise((r) => setTimeout(r, 50));
+    const unsafeRep = await dir.testConnection();
+    assert.equal(spyRequests.length, 0, `unsafe HTTP custom URL must make 0 calls across auto/prefetch/test/models: ${unsafeCustom}`);
+    assert.ok(unsafeRep.modelsError, `testConnection must report error on: ${unsafeCustom}`);
+  }
+
+  // Scenario 3: Switch to keyless loopback local services (`127.0.0.1`, `localhost`, `[::1]`) -> HTTP allowed, ZERO old key headers!
+  for (const localUrl of ['http://127.0.0.1:11434/v1', 'http://localhost:1234/v1', 'http://[::1]:11434/v1']) {
+    spyRequests.length = 0;
+    cfg.provider = 'custom';
+    cfg.baseUrl = localUrl;
+    cfg.model = 'qwen3';
+    await dir.onSetupChanged();
+
+    // Auto-decide & prefetch pause until user confirms keyless local mode
+    const localSong = { id: `loc-${localUrl}`, source: 'netease', title: '本机无密钥曲', artist: '本地歌手', ref: 'rloc' };
+    activeSong = localSong;
+    dir.onLyricsLoaded(localSong, lines);
+    await dir.onSongChanged(localSong);
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(spyRequests.length, 0, `auto-decide pauses before keyless confirmation on: ${localUrl}`);
+
+    // Manual testConnection on loopback is allowed over HTTP and MUST strip all old credentials!
+    const preConfirmTest = await dir.testConnection();
+    assert.ok(preConfirmTest.models && preConfirmTest.chat, `loopback HTTP testConnection succeeds cleanly on: ${localUrl}`);
+    assert.ok(spyRequests.length >= 2);
+    for (const req of spyRequests) {
+      assert.equal('Authorization' in req.headers, false, `must not send Authorization header to loopback: ${localUrl}`);
+      assert.equal('authorization' in req.headers, false);
+      assert.equal('x-api-key' in req.headers, false);
+      assert.equal(req.rawInit.includes('sk-openai-only') || req.rawInit.includes('sk-legacy-from-200'), false, 'zero credential leak to loopback');
+    }
+
+    // Confirm keyless local mode -> auto-decide resumes cleanly with zero credential headers!
+    spyRequests.length = 0;
+    await dir.confirmKeylessLocalEndpoint();
+    for (let i = 0; i < 40 && spyRequests.length < 2; i += 1) await new Promise((r) => setTimeout(r, 25));
+    assert.ok(spyRequests.length >= 2, `confirming keyless local mode resumes auto-decide on: ${localUrl}`);
+    for (const req of spyRequests) {
+      assert.equal('Authorization' in req.headers, false, `auto-decide on loopback carries zero Authorization: ${localUrl}`);
+      assert.equal(req.rawInit.includes('sk-openai-only') || req.rawInit.includes('sk-legacy-from-200'), false);
+    }
+  }
+
+  // Switching BACK to DeepSeek remembers DeepSeek's own bound encrypted key without leaking to others!
+  spyRequests.length = 0;
+  cfg.provider = 'deepseek';
+  cfg.baseUrl = '';
+  cfg.model = 'deepseek-chat';
+  await dir.onSetupChanged();
+  const backToDeepseek = await dir.testConnection();
+  assert.ok(backToDeepseek.models && backToDeepseek.chat);
+  assert.ok(spyRequests.every((r) => r.url.startsWith('https://api.deepseek.com/v1/') && r.headers.Authorization === 'Bearer sk-legacy-from-200'));
+
+  unmountP();
+  unsubSecret();
+  dir.stop();
 });
 
 for (const run of pending) await run();

@@ -1,4 +1,4 @@
-// 花笺出品 · AI 歌词舞台总控 2.0.0 — built from src/ by dev/build.mjs; edit src/, not this file.
+// 花笺出品 · AI 歌词舞台总控 2.0.1 — built from src/ by dev/build.mjs; edit src/, not this file.
 // Source modules are kept in separate scopes below, in dependency order.
 
 // ---- src/params.mjs
@@ -3703,7 +3703,9 @@ return { MAX_IMPORT_BYTES, parseLegacyData, pickAndReadLegacyFile, mergeLegacyIn
 
 // ---- src/providers.mjs
 const __providers = (() => {
-// Endpoint presets for OpenAI-compatible chat APIs.
+// Endpoint presets, strict HTTPS / loopback protocol whitelist, and deterministic
+// service endpoint normalization (single source of truth across auto-decide,
+// background prefetch, testConnection, listModels, and credential binding).
 
 const PROVIDERS = {
   custom: { label: '自定义（填下面的接口地址）', url: '' },
@@ -3748,29 +3750,159 @@ const thinkingMethodFor = ({ method, provider, url }) => {
 
 const baseUrlFor = ({ provider, baseUrl }) => String(baseUrl ?? '').trim() || PROVIDERS[provider]?.url || '';
 
-const isLocalUrl = (url) => /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)(:\d+)?(\/|$)/i.test(String(url).trim());
+/** True ONLY for explicit local loopback hosts (`localhost`, `127.0.0.1`, `::1` / `[::1]`). */
+const isStrictLoopbackHost = (hostname) => {
+  const raw = String(hostname ?? '').trim().toLowerCase();
+  const bare = raw.startsWith('[') && raw.endsWith(']') ? raw.slice(1, -1) : raw;
+  return bare === 'localhost' || bare === '127.0.0.1' || bare === '::1';
+};
+
+const EXPLICIT_SCHEME_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*):/;
+const LITERAL_LOOPBACK_AUTHORITY_RE = /^(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i;
+
+/**
+ * Canonicalizes and validates a service base URL:
+ *   - Allows `https:` for valid hosts without userinfo;
+ *   - Allows `http:` ONLY for literal local loopback (`localhost`, `127.0.0.1`, `[::1]`) without userinfo;
+ *   - Rejects non-loopback `http:` (including `0.0.0.0`, `[::]`, LAN IPs, `localhost.evil.com`, `127.0.0.1.evil.com`),
+ *     embedded `user:pass@`, protocol-relative `//...`, and non-HTTP(S) schemes;
+ *   - Produces a deterministic `endpointKey` (`lowercase scheme + lowercase host + non-default port + normalized base path`,
+ *     with trailing `/`, `/chat/completions`, `/models`, query, and hash stripped; empty `/` normalized to `/v1`).
+ */
+const normalizeServiceEndpoint = (rawBase) => {
+  const raw = String(rawBase ?? '').trim();
+  if (!raw) {
+    return {
+      ok: false,
+      code: 'no-config',
+      reason: '还没有选择服务商或填写接口地址（设置 → 模组 → 花笺出品 · AI 歌词舞台总控）',
+    };
+  }
+  if (raw.startsWith('//')) {
+    return {
+      ok: false,
+      code: 'invalid-url',
+      reason: '接口地址格式有误：请填写完整的 https:// 地址或本机回环地址',
+    };
+  }
+
+  let candidate = raw;
+  const schemeMatch = EXPLICIT_SCHEME_RE.exec(raw);
+  if (schemeMatch) {
+    const scheme = schemeMatch[1].toLowerCase();
+    if (scheme !== 'https' && scheme !== 'http') {
+      return {
+        ok: false,
+        code: 'insecure-url',
+        reason: '安全限制：仅允许 HTTPS 或本机回环 HTTP（localhost / 127.0.0.1 / [::1]）',
+      };
+    }
+    if (!/^https?:\/\//i.test(raw)) {
+      return {
+        ok: false,
+        code: 'invalid-url',
+        reason: '接口地址格式有误：协议后缺少 //',
+      };
+    }
+  } else {
+    candidate = `https://${raw}`;
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    return {
+      ok: false,
+      code: 'invalid-url',
+      reason: '接口地址格式有误，请检查拼写',
+    };
+  }
+
+  if (parsed.username || parsed.password) {
+    return {
+      ok: false,
+      code: 'invalid-url',
+      reason: '安全限制：接口地址不允许包含账号或密码（user:pass@）',
+    };
+  }
+  if (!parsed.hostname) {
+    return {
+      ok: false,
+      code: 'invalid-url',
+      reason: '接口地址缺少有效主机名',
+    };
+  }
+
+  const rawAuthority = candidate.replace(/^https?:\/\//i, '').split(/[/?#]/)[0];
+  if (rawAuthority.includes('@')) {
+    return {
+      ok: false,
+      code: 'invalid-url',
+      reason: '安全限制：接口地址不允许包含账号或密码（@）',
+    };
+  }
+
+  const isLoopback = isStrictLoopbackHost(parsed.hostname) && LITERAL_LOOPBACK_AUTHORITY_RE.test(rawAuthority);
+  const protocol = parsed.protocol.toLowerCase();
+
+  if (protocol !== 'https:' && !(protocol === 'http:' && isLoopback)) {
+    return {
+      ok: false,
+      code: 'insecure-url',
+      reason: '安全限制：非本机服务必须使用 HTTPS（仅 localhost / 127.0.0.1 / [::1] 允许 HTTP）',
+    };
+  }
+
+  let normPath = (parsed.pathname || '/')
+    .replace(/\/{2,}/g, '/')
+    .replace(/\/+$/, '')
+    .replace(/\/(chat\/completions|models)$/i, '')
+    .replace(/\/+$/, '');
+  if (!normPath || normPath === '/') normPath = '/v1';
+
+  const origin = parsed.origin.toLowerCase();
+  const endpointKey = `${origin}${normPath}`;
+  const query = parsed.search || '';
+  const requestBaseUrl = `${endpointKey}${query}`;
+
+  return {
+    ok: true,
+    endpointKey,
+    requestBaseUrl,
+    origin,
+    path: normPath,
+    query,
+    protocol,
+    isLoopback,
+  };
+};
+
+const isLocalUrl = (url) => {
+  const norm = normalizeServiceEndpoint(url);
+  return Boolean(norm.ok && norm.isLoopback);
+};
 
 const endpointUrl = (base, endpoint) => {
-  let url = String(base ?? '').trim();
-  if (!url) return null;
-  if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
-  const cut = url.search(/[?#]/);
-  const query = cut === -1 ? '' : url.slice(cut);
-  let path = (cut === -1 ? url : url.slice(0, cut)).replace(/\/+$/, '').replace(/\/(chat\/completions|models)$/i, '');
-  if (/^https?:\/\/[^/]+$/i.test(path)) path += '/v1';
-  return `${path}/${endpoint}${query}`;
+  const raw = String(base ?? '').trim();
+  if (!raw) return null;
+  const norm = normalizeServiceEndpoint(raw);
+  if (!norm.ok) {
+    throw Object.assign(new Error(norm.reason), { code: norm.code });
+  }
+  const cleanEndpoint = String(endpoint ?? '').replace(/^\/+/, '');
+  return `${norm.endpointKey}/${cleanEndpoint}${norm.query}`;
 };
-return { PROVIDERS, THINKING_OFF, thinkingMethodFor, baseUrlFor, isLocalUrl, endpointUrl };
+return { PROVIDERS, THINKING_OFF, thinkingMethodFor, baseUrlFor, isStrictLoopbackHost, normalizeServiceEndpoint, isLocalUrl, endpointUrl };
 })();
 
 // ---- src/llm.mjs
 const __llm = (() => {
 // OpenAI-compatible chat calls through `folium.net.fetch` (host-side, no CORS),
-// supporting adaptive optional-field negotiation (`reasoning_effort: 'none'` ->
-// `'low'` -> dropped, `max_tokens` -> `max_completion_tokens`, etc.) and
-// instant cancellation via `AbortSignal`.
+// enforcing strict HTTPS / loopback URL validation and execution-layer credential
+// binding checks before any packet leaves the mod.
 
-const { endpointUrl } = __providers;
+const { endpointUrl, normalizeServiceEndpoint } = __providers;
 
 const TIMEOUT_MS = 45000;
 const MAX_TOKENS = 1200;
@@ -3831,9 +3963,28 @@ const explainStatus = (status) => ({
   429: '请求太频繁或额度用完了',
 }[status] ?? (status >= 500 ? '服务商那边出错了，稍后再试' : ''));
 
-const headersFor = (apiKey) => ({
+/**
+ * Execution-layer defense-in-depth: verifies the target URL satisfies the strict
+ * HTTPS / loopback whitelist and ensures `apiKey` is NEVER attached unless its
+ * `boundEndpointKey` matches the normalized target endpoint.
+ */
+const resolveAuthorizedKey = ({ baseUrl, targetUrl, apiKey, boundEndpointKey, authMode }) => {
+  const targetNorm = normalizeServiceEndpoint(targetUrl || baseUrl);
+  if (!targetNorm.ok) {
+    throw Object.assign(new Error(targetNorm.reason), { code: targetNorm.code });
+  }
+  if (boundEndpointKey !== undefined) {
+    if (authMode === 'none' || !boundEndpointKey || boundEndpointKey !== targetNorm.endpointKey) {
+      if (targetNorm.isLoopback) return '';
+      throw Object.assign(new Error('服务地址已变更或旧密钥归属待确认，已拦截请求以防密钥外发'), { code: 'auth-pending' });
+    }
+  }
+  return String(apiKey ?? '');
+};
+
+const headersFor = (effectiveApiKey) => ({
   'Content-Type': 'application/json',
-  ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+  ...(effectiveApiKey ? { Authorization: `Bearer ${effectiveApiKey}` } : {}),
 });
 
 const bodyFor = ({ model, temperature, thinkingFields, messages, system, user }, compat) => {
@@ -3879,6 +4030,8 @@ const chatJson = async ({
   fetch,
   baseUrl,
   apiKey,
+  boundEndpointKey = undefined,
+  authMode = undefined,
   model,
   temperature,
   thinkingFields = {},
@@ -3892,6 +4045,8 @@ const chatJson = async ({
   const url = endpointUrl(baseUrl, 'chat/completions');
   if (!url) throw new Error('还没有选择服务商或填写接口地址');
   if (!model) throw new Error('还没有填写模型名');
+  const effectiveKey = resolveAuthorizedKey({ baseUrl, targetUrl: url, apiKey, boundEndpointKey, authMode });
+
   let compat = { drop: [], ...start };
   const started = performance.now();
 
@@ -3902,14 +4057,14 @@ const chatJson = async ({
     try {
       const reqInit = {
         method: 'POST',
-        headers: headersFor(apiKey),
+        headers: headersFor(effectiveKey),
         body: JSON.stringify(body),
         timeoutMs: TIMEOUT_MS,
       };
       response = await raceWithSignal(fetch(url, reqInit), signal);
     } catch (error) {
       if (error?.name === 'AbortError' || error?.aborted || signal?.aborted) throw abortError();
-      throw new Error(`连不上接口：${redact(error?.message ?? error, apiKey)}`);
+      throw new Error(`连不上接口：${redact(error?.message ?? error, effectiveKey)}`);
     }
     if (response.ok) {
       let data;
@@ -3937,7 +4092,7 @@ const chatJson = async ({
     }
     const errorText = (() => {
       try {
-        return redact(response.text(), apiKey);
+        return redact(response.text(), effectiveKey);
       } catch {
         return '';
       }
@@ -3953,10 +4108,11 @@ const chatJson = async ({
   throw new Error('接口一直拒绝请求，换个模型试试');
 };
 
-const listModels = async ({ fetch, baseUrl, apiKey }) => {
+const listModels = async ({ fetch, baseUrl, apiKey, boundEndpointKey = undefined, authMode = undefined }) => {
   const url = endpointUrl(baseUrl, 'models');
   if (!url) throw new Error('还没有选择服务商或填写接口地址');
-  const response = await fetch(url, { method: 'GET', headers: headersFor(apiKey), timeoutMs: 15000 });
+  const effectiveKey = resolveAuthorizedKey({ baseUrl, targetUrl: url, apiKey, boundEndpointKey, authMode });
+  const response = await fetch(url, { method: 'GET', headers: headersFor(effectiveKey), timeoutMs: 15000 });
   if (!response.ok) {
     const hint = explainStatus(response.status);
     throw new Error(`获取模型列表失败 ${response.status}${hint ? `（${hint}）` : ''}`);
@@ -3968,17 +4124,17 @@ const listModels = async ({ fetch, baseUrl, apiKey }) => {
 
 const PING_SYSTEM = '只输出一个 JSON 对象：{"ok": true, "word": "一个描述夜晚的中文词"}';
 
-const testConnection = async ({ fetch, baseUrl, apiKey, model, thinkingFields, compat }) => {
+const testConnection = async ({ fetch, baseUrl, apiKey, boundEndpointKey = undefined, authMode = undefined, model, thinkingFields, compat }) => {
   const report = { models: null, modelsError: null, modelListed: null, chat: null, chatError: null };
   try {
-    report.models = await listModels({ fetch, baseUrl, apiKey });
+    report.models = await listModels({ fetch, baseUrl, apiKey, boundEndpointKey, authMode });
     report.modelListed = report.models.length === 0 ? null : report.models.includes(model);
   } catch (error) {
     report.modelsError = String(error?.message ?? error);
   }
   if (model) {
     try {
-      report.chat = await chatJson({ fetch, baseUrl, apiKey, model, temperature: 0.2, thinkingFields, system: PING_SYSTEM, user: '测试', compat });
+      report.chat = await chatJson({ fetch, baseUrl, apiKey, boundEndpointKey, authMode, model, temperature: 0.2, thinkingFields, system: PING_SYSTEM, user: '测试', compat });
     } catch (error) {
       report.chatError = String(error?.message ?? error);
     }
@@ -3988,9 +4144,471 @@ const testConnection = async ({ fetch, baseUrl, apiKey, model, thinkingFields, c
 return { usageOf, chatJson, listModels, testConnection };
 })();
 
+// ---- src/credentials.mjs
+const __credentials = (() => {
+// Per-endpoint encrypted API key vault (`folium.secrets` slot `apiKey`) +
+// non-secret binding ledger (`store` key `endpointAuth`).
+//
+// Security invariants (folium-compound#495):
+//   1. Keys are NEVER stored in plaintext in `folium.storage` (`mod-data.json`);
+//      all secret material stays inside OS-encrypted `folium.secrets` (`apiKey`).
+//   2. Every key is strictly bound to a deterministic normalized `endpointKey`
+//      (`normalizeServiceEndpoint(rawBaseUrl).endpointKey`).
+//   3. Upgrading from v1.1.0 / v2.0.0 with a pre-existing unbound `apiKey`
+//      quarantines that secret in `vault.legacy` (`auth-pending`) — automatic
+//      decisions, background prefetch, and testConnection NEVER send it until
+//      the user explicitly confirms ownership or enters a new key.
+//   4. Switching provider, modifying custom `baseUrl`, or switching to a local
+//      loopback service (`localhost` / `127.0.0.1` / `[::1]`) NEVER carries
+//      another endpoint's key; execution-layer `createBoundFetch` strips any
+//      credential header not explicitly bound to the target URL.
+
+const { normalizeServiceEndpoint } = __providers;
+
+const VAULT_PREFIX = '\u0000stage-control-keys-v1:';
+const AUTH_STORE_KEY = 'endpointAuth';
+
+/** Non-reversible 64-bit dual-FNV1a tag for matching bound secret state without storing secrets in `mod-data.json`. */
+const keyFingerprint = (secret) => {
+  const str = `stage-control-v201:${String(secret ?? '')}`;
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < str.length; i += 1) {
+    const code = str.charCodeAt(i);
+    h1 ^= code;
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+    h2 ^= code + (i & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+  }
+  return `${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`;
+};
+
+const parseRawSecretSlot = (raw) => {
+  if (typeof raw !== 'string' || !raw) {
+    return { isVault: false, keys: {}, legacy: null, raw: '' };
+  }
+  if (raw.startsWith(VAULT_PREFIX)) {
+    try {
+      const parsed = JSON.parse(raw.slice(VAULT_PREFIX.length));
+      const keys = {};
+      for (const [ep, val] of Object.entries(parsed?.keys && typeof parsed.keys === 'object' ? parsed.keys : {})) {
+        if (typeof ep === 'string' && ep && typeof val === 'string' && val) {
+          keys[ep] = val;
+        }
+      }
+      const legacy = typeof parsed?.legacy === 'string' && parsed.legacy ? parsed.legacy : null;
+      return { isVault: true, keys, legacy, raw };
+    } catch {
+      return { isVault: true, keys: {}, legacy: null, raw: '' };
+    }
+  }
+  return { isVault: false, keys: {}, legacy: null, raw: raw.trim() };
+};
+
+const createCredentialManager = ({ folium, store }) => {
+  let initPromise = null;
+  let selfWriteDepth = 0;
+  let memVault = { keys: {}, legacy: null };
+  let cachedStatus = {
+    status: 'no-config',
+    code: 'no-config',
+    readyForAuto: false,
+    endpointKey: null,
+    isLoopback: false,
+    hasLegacyKey: false,
+    hasOtherKeys: false,
+    message: '',
+  };
+
+  const loadAuthLedger = async () => {
+    const raw = await store.get(AUTH_STORE_KEY);
+    if (raw && raw.v === 1 && raw.bound && typeof raw.bound === 'object' && !Array.isArray(raw.bound)) {
+      return { v: 1, bound: { ...raw.bound } };
+    }
+    return null;
+  };
+
+  const saveAuthLedger = async (ledger) => {
+    const clean = { v: 1, bound: { ...(ledger?.bound ?? {}) } };
+    await store.set(AUTH_STORE_KEY, clean);
+    return clean;
+  };
+
+  const writeVaultToSecrets = async (vault) => {
+    const cleanKeys = {};
+    for (const [ep, val] of Object.entries(vault?.keys ?? {})) {
+      if (typeof ep === 'string' && ep && typeof val === 'string' && val) cleanKeys[ep] = val;
+    }
+    const cleanLegacy = typeof vault?.legacy === 'string' && vault.legacy ? vault.legacy : null;
+    memVault = { keys: cleanKeys, legacy: cleanLegacy };
+
+    if (typeof folium?.secrets?.set === 'function') {
+      selfWriteDepth += 1;
+      try {
+        if (Object.keys(cleanKeys).length === 0 && !cleanLegacy) {
+          await folium.secrets.set('apiKey', null);
+        } else {
+          const encoded = `${VAULT_PREFIX}${JSON.stringify({ keys: cleanKeys, legacy: cleanLegacy })}`;
+          await folium.secrets.set('apiKey', encoded);
+        }
+      } finally {
+        selfWriteDepth -= 1;
+      }
+    }
+  };
+
+  const init = () => {
+    if (!initPromise) {
+      initPromise = (async () => {
+        const raw = (await folium?.secrets?.get?.('apiKey')) ?? null;
+        const ledger = await loadAuthLedger();
+        const parsed = parseRawSecretSlot(raw);
+
+        if (parsed.isVault) {
+          memVault = { keys: parsed.keys, legacy: parsed.legacy };
+          if (!ledger) await saveAuthLedger({ v: 1, bound: {} });
+          return;
+        }
+
+        if (parsed.raw) {
+          const fp = keyFingerprint(parsed.raw);
+          const matchedEndpoints = Object.entries(ledger?.bound ?? {})
+            .filter(([, meta]) => meta?.mode === 'key' && meta?.fp === fp)
+            .map(([ep]) => ep);
+
+          if (ledger && matchedEndpoints.length > 0) {
+            const keys = {};
+            for (const ep of matchedEndpoints) keys[ep] = parsed.raw;
+            memVault = { keys, legacy: null };
+            await writeVaultToSecrets(memVault);
+            return;
+          }
+
+          // Unbound pre-existing key (v1.1.0 / v2.0.0 upgrade): quarantine in `legacy`, NEVER auto-bind!
+          memVault = { keys: {}, legacy: parsed.raw };
+          await saveAuthLedger(ledger ?? { v: 1, bound: {} });
+          await writeVaultToSecrets(memVault);
+          return;
+        }
+
+        memVault = { keys: {}, legacy: null };
+        if (!ledger) await saveAuthLedger({ v: 1, bound: {} });
+      })();
+    }
+    return initPromise;
+  };
+
+  /** Syncs synchronous UI snapshot returned by `director.getState().auth`. */
+  const updateCachedStatus = (info) => {
+    cachedStatus = {
+      status: info.status,
+      code: info.code,
+      readyForAuto: Boolean(info.readyForAuto),
+      endpointKey: info.endpointKey ?? null,
+      isLoopback: Boolean(info.isLoopback),
+      hasLegacyKey: Boolean(info.hasLegacyKey),
+      hasOtherKeys: Boolean(info.hasOtherKeys),
+      message: info.message ?? '',
+    };
+    return info;
+  };
+
+  const inspectEndpoint = async (rawBaseUrl, { forManualTest = false } = {}) => {
+    await init();
+    const hasLegacyKey = Boolean(memVault.legacy);
+    const norm = normalizeServiceEndpoint(rawBaseUrl);
+    if (!norm.ok) {
+      return updateCachedStatus({
+        ok: false,
+        status: norm.code,
+        code: norm.code,
+        readyForAuto: false,
+        endpointKey: null,
+        isLoopback: false,
+        hasLegacyKey,
+        hasOtherKeys: Object.keys(memVault.keys).length > 0,
+        message: norm.reason,
+      });
+    }
+
+    const ledger = (await loadAuthLedger()) ?? { v: 1, bound: {} };
+    const record = ledger.bound?.[norm.endpointKey] ?? null;
+    const boundSecret = memVault.keys[norm.endpointKey] ?? '';
+    const hasOtherKeys = Object.keys(memVault.keys).some((k) => k !== norm.endpointKey && Boolean(memVault.keys[k]));
+
+    // 1) Confirmed key bound specifically to this normalized `endpointKey`
+    if (record?.mode === 'key' && boundSecret && record.fp === keyFingerprint(boundSecret)) {
+      const info = {
+        ok: true,
+        status: 'bound-key',
+        code: 'ok',
+        readyForAuto: true,
+        authMode: 'key',
+        apiKey: boundSecret,
+        boundEndpointKey: norm.endpointKey,
+        endpointKey: norm.endpointKey,
+        norm,
+        isLoopback: norm.isLoopback,
+        hasLegacyKey,
+        hasOtherKeys,
+        message: '',
+      };
+      updateCachedStatus(info);
+      return info;
+    }
+
+    // 2) Strict loopback local service (`localhost` / `127.0.0.1` / `[::1]`)
+    if (norm.isLoopback) {
+      const autoKeylessAllowed = record?.mode === 'none' || (!hasLegacyKey && !hasOtherKeys);
+      if (autoKeylessAllowed) {
+        const info = {
+          ok: true,
+          status: 'bound-keyless',
+          code: 'ok',
+          readyForAuto: true,
+          authMode: 'none',
+          apiKey: '',
+          boundEndpointKey: norm.endpointKey,
+          endpointKey: norm.endpointKey,
+          norm,
+          isLoopback: true,
+          hasLegacyKey,
+          hasOtherKeys,
+          message: '',
+        };
+        updateCachedStatus(info);
+        return info;
+      }
+
+      const pendingMsg = '已切换到本机服务地址，已暂停自动请求与预取（旧密钥绝不发往本机服务）；请点击“确认本机无密钥模式”恢复自动请求';
+      updateCachedStatus({
+        ok: false,
+        status: 'auth-pending',
+        code: 'auth-pending',
+        readyForAuto: false,
+        endpointKey: norm.endpointKey,
+        isLoopback: true,
+        hasLegacyKey,
+        hasOtherKeys,
+        message: pendingMsg,
+      });
+
+      if (forManualTest) {
+        return {
+          ok: true,
+          status: 'bound-keyless',
+          code: 'ok',
+          readyForAuto: false,
+          authMode: 'none',
+          apiKey: '',
+          boundEndpointKey: norm.endpointKey,
+          endpointKey: norm.endpointKey,
+          norm,
+          isLoopback: true,
+          hasLegacyKey,
+          hasOtherKeys,
+          message: pendingMsg,
+        };
+      }
+
+      return {
+        ok: false,
+        status: 'auth-pending',
+        code: 'auth-pending',
+        readyForAuto: false,
+        endpointKey: norm.endpointKey,
+        norm,
+        isLoopback: true,
+        hasLegacyKey,
+        hasOtherKeys,
+        message: pendingMsg,
+      };
+    }
+
+    // 3) Remote HTTPS service without a bound key for `norm.endpointKey`
+    if (hasLegacyKey) {
+      return updateCachedStatus({
+        ok: false,
+        status: 'auth-pending',
+        code: 'auth-pending',
+        readyForAuto: false,
+        endpointKey: norm.endpointKey,
+        norm,
+        isLoopback: false,
+        hasLegacyKey: true,
+        hasOtherKeys,
+        message: '升级或切换地址后旧密钥归属待确认，已暂停自动请求与预取；请重新填写密钥，或确认旧密钥归属当前地址',
+      });
+    }
+
+    if (hasOtherKeys) {
+      return updateCachedStatus({
+        ok: false,
+        status: 'auth-pending',
+        code: 'auth-pending',
+        readyForAuto: false,
+        endpointKey: norm.endpointKey,
+        norm,
+        isLoopback: false,
+        hasLegacyKey: false,
+        hasOtherKeys: true,
+        message: '服务地址已变更，当前地址尚未绑定密钥，已暂停自动请求与预取；请为当前地址填写密钥',
+      });
+    }
+
+    return updateCachedStatus({
+      ok: false,
+      status: 'no-key',
+      code: 'no-key',
+      readyForAuto: false,
+      endpointKey: norm.endpointKey,
+      norm,
+      isLoopback: false,
+      hasLegacyKey: false,
+      hasOtherKeys: false,
+      message: '还没有填写 API 密钥（可在面板直接填写绑定，或到 设置 → 模组 → 花笺出品 · AI 歌词舞台总控 填写）',
+    });
+  };
+
+  /** Handles external user edits to `{ key: 'apiKey', type: 'secret' }` in Folia Settings. */
+  const onExternalSecretChanged = async (rawBaseUrl) => {
+    if (selfWriteDepth > 0) return false;
+    await init();
+    const raw = (await folium?.secrets?.get?.('apiKey')) ?? null;
+    const parsed = parseRawSecretSlot(raw);
+    if (parsed.isVault) {
+      memVault = { keys: parsed.keys, legacy: parsed.legacy };
+      await inspectEndpoint(rawBaseUrl);
+      return true;
+    }
+
+    const ledger = (await loadAuthLedger()) ?? { v: 1, bound: {} };
+    const norm = normalizeServiceEndpoint(rawBaseUrl);
+
+    if (!parsed.raw) {
+      memVault.legacy = null;
+      if (norm.ok) {
+        delete memVault.keys[norm.endpointKey];
+        if (norm.isLoopback) {
+          ledger.bound[norm.endpointKey] = { mode: 'none', at: Date.now() };
+        } else {
+          delete ledger.bound[norm.endpointKey];
+        }
+      }
+      await saveAuthLedger(ledger);
+      await writeVaultToSecrets(memVault);
+      await inspectEndpoint(rawBaseUrl);
+      return true;
+    }
+
+    if (norm.ok) {
+      memVault.keys[norm.endpointKey] = parsed.raw;
+      memVault.legacy = null;
+      ledger.bound[norm.endpointKey] = { mode: 'key', fp: keyFingerprint(parsed.raw), at: Date.now() };
+    } else {
+      memVault.legacy = parsed.raw;
+    }
+    await saveAuthLedger(ledger);
+    await writeVaultToSecrets(memVault);
+    await inspectEndpoint(rawBaseUrl);
+    return true;
+  };
+
+  const saveKeyForEndpoint = async (rawBaseUrl, newKey) => {
+    await init();
+    const trimmed = String(newKey ?? '').trim();
+    if (!trimmed) throw new Error('请先输入有效的 API 密钥');
+    const norm = normalizeServiceEndpoint(rawBaseUrl);
+    if (!norm.ok) throw Object.assign(new Error(norm.reason), { code: norm.code });
+    const ledger = (await loadAuthLedger()) ?? { v: 1, bound: {} };
+    memVault.keys[norm.endpointKey] = trimmed;
+    memVault.legacy = null;
+    ledger.bound[norm.endpointKey] = { mode: 'key', fp: keyFingerprint(trimmed), at: Date.now() };
+    await saveAuthLedger(ledger);
+    await writeVaultToSecrets(memVault);
+    return inspectEndpoint(rawBaseUrl);
+  };
+
+  const confirmLegacyKeyForEndpoint = async (rawBaseUrl) => {
+    await init();
+    const norm = normalizeServiceEndpoint(rawBaseUrl);
+    if (!norm.ok) throw Object.assign(new Error(norm.reason), { code: norm.code });
+    const candidate = memVault.legacy;
+    if (!candidate) throw new Error('当前没有待确认的旧密钥，请直接填写新密钥');
+    const ledger = (await loadAuthLedger()) ?? { v: 1, bound: {} };
+    memVault.keys[norm.endpointKey] = candidate;
+    memVault.legacy = null;
+    ledger.bound[norm.endpointKey] = { mode: 'key', fp: keyFingerprint(candidate), at: Date.now() };
+    await saveAuthLedger(ledger);
+    await writeVaultToSecrets(memVault);
+    return inspectEndpoint(rawBaseUrl);
+  };
+
+  const confirmKeylessLocalEndpoint = async (rawBaseUrl) => {
+    await init();
+    const norm = normalizeServiceEndpoint(rawBaseUrl);
+    if (!norm.ok) throw Object.assign(new Error(norm.reason), { code: norm.code });
+    if (!norm.isLoopback) throw new Error('只有本机回环地址（localhost / 127.0.0.1 / [::1]）才能启用无密钥模式');
+    const ledger = (await loadAuthLedger()) ?? { v: 1, bound: {} };
+    delete memVault.keys[norm.endpointKey];
+    ledger.bound[norm.endpointKey] = { mode: 'none', at: Date.now() };
+    await saveAuthLedger(ledger);
+    await writeVaultToSecrets(memVault);
+    return inspectEndpoint(rawBaseUrl);
+  };
+
+  const clearUnboundKey = async (rawBaseUrl) => {
+    await init();
+    memVault.legacy = null;
+    await writeVaultToSecrets(memVault);
+    return inspectEndpoint(rawBaseUrl);
+  };
+
+  /** Execution-layer `fetch` wrapper that physically blocks protocol downgrade and unbound credential headers. */
+  const createBoundFetch = (norm, authGrant) => async (url, init = {}) => {
+    const targetNorm = normalizeServiceEndpoint(url);
+    if (!targetNorm.ok) {
+      throw Object.assign(new Error(targetNorm.reason), { code: targetNorm.code });
+    }
+    if (targetNorm.endpointKey !== norm.endpointKey) {
+      throw Object.assign(new Error('请求目标地址与当前绑定接口不一致，已拒绝发包'), { code: 'auth-pending' });
+    }
+    const headers = { ...(init?.headers ?? {}) };
+    const authorized = authGrant?.authMode === 'key'
+      && authGrant?.boundEndpointKey === targetNorm.endpointKey
+      && Boolean(authGrant?.apiKey);
+    if (!authorized) {
+      for (const hk of Object.keys(headers)) {
+        const lower = hk.toLowerCase();
+        if (lower === 'authorization' || lower === 'x-api-key' || lower === 'api-key') {
+          delete headers[hk];
+        }
+      }
+      if (!targetNorm.isLoopback) {
+        throw Object.assign(new Error('当前接口地址尚未绑定有效密钥，已拦截外发请求'), { code: 'auth-pending' });
+      }
+    }
+    return folium.net.fetch(url, { ...init, headers });
+  };
+
+  return {
+    init,
+    inspectEndpoint,
+    onExternalSecretChanged,
+    saveKeyForEndpoint,
+    confirmLegacyKeyForEndpoint,
+    confirmKeylessLocalEndpoint,
+    clearUnboundKey,
+    createBoundFetch,
+    getCachedStatus: () => ({ ...cachedStatus }),
+  };
+};
+return { createCredentialManager };
+})();
+
 // ---- src/director.mjs
 const __director = (() => {
-// Dual-core AI lyric stage director state machine (v2.0.0):
+// Dual-core AI lyric stage director state machine (v2.0.1):
 //   - Line-boundary `isSafeMoment` + 8s forced timeout fallback + `applyToken`
 //     decoupled from global `busy` (waiting for a gap never blocks buttons or prefetch).
 //   - Minimalist 3-state remembered-song anti-repeat routing (`locked` / preferred /
@@ -4012,7 +4630,8 @@ const { readHostAnalysis, createAudioProbe, detectContradiction, summarizeAudioF
 const { parseLegacyData, pickAndReadLegacyFile, mergeLegacyIntoStore } = __import;
 const { chatJson, testConnection } = __llm;
 const { addFeedback, briefPrint, describeItem, emptyTaste, normalizeTaste, similarExamples, tasteBias, tasteSummary } = __taste;
-const { baseUrlFor, isLocalUrl, thinkingMethodFor, THINKING_OFF } = __providers;
+const { baseUrlFor, isLocalUrl, normalizeServiceEndpoint, thinkingMethodFor, THINKING_OFF } = __providers;
+const { createCredentialManager } = __credentials;
 
 const LYRICS_WAIT_MS = 5000;
 const DEFAULT_MAX_SAFE_WAIT_MS = 8000;
@@ -4022,6 +4641,7 @@ const SAFE_POLL_MS = 120;
 const CACHED_PRICE_RATIO = 0.1;
 const DESCRIBE_BATCH_SIZE = 15;
 const VALID_INTENSITIES = ['calm', 'normal', 'chaotic'];
+const SETUP_PAUSE_PHASES = ['no-key', 'no-config', 'auth-pending', 'insecure-url', 'invalid-url'];
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -4064,6 +4684,8 @@ const createDirector = ({
   const log = folium.log;
   const renderListeners = new Set();
   const catalog = modeCatalog ?? createModeCatalog(store);
+  const credentials = createCredentialManager({ folium, store });
+  let lastObservedEndpointKey = null;
 
   let generation = 0;
   let applyToken = 0;
@@ -4206,24 +4828,35 @@ const createDirector = ({
     await store.set('stats', totals).catch(() => {});
   };
 
-  const endpoint = async () => {
+  const endpoint = async ({ allowEmptyModel = false, forManualTest = false } = {}) => {
     const values = settings();
-    const baseUrl = baseUrlFor(values);
-    if (!baseUrl) throw Object.assign(new Error('还没有选择服务商（设置 → 模组 → 花笺出品 · AI 歌词舞台总控）'), { code: 'no-config' });
-    if (!values.model) throw Object.assign(new Error('还没有填写模型名（可以先点“测试连接”看看有哪些）'), { code: 'no-config' });
-    const apiKey = (await folium.secrets.get('apiKey')) ?? '';
-    if (!apiKey && !isLocalUrl(baseUrl)) throw Object.assign(new Error('还没有填写 API 密钥（设置 → 模组 → 花笺出品 · AI 歌词舞台总控）'), { code: 'no-key' });
-    const method = thinkingMethodFor({ method: values.thinking, provider: values.provider, url: baseUrl });
-    const compatKey = `compat:${baseUrl}|${values.model}`;
+    const rawBaseUrl = baseUrlFor(values);
+    const norm = normalizeServiceEndpoint(rawBaseUrl);
+    if (!norm.ok) {
+      await credentials.inspectEndpoint(rawBaseUrl);
+      throw Object.assign(new Error(norm.reason), { code: norm.code });
+    }
+    if (!allowEmptyModel && !values.model) {
+      await credentials.inspectEndpoint(rawBaseUrl);
+      throw Object.assign(new Error('还没有填写模型名（可以先点“测试连接”看看有哪些）'), { code: 'no-config' });
+    }
+    const auth = await credentials.inspectEndpoint(rawBaseUrl, { forManualTest });
+    if (!auth.ok) {
+      throw Object.assign(new Error(auth.message), { code: auth.code });
+    }
+    const method = thinkingMethodFor({ method: values.thinking, provider: values.provider, url: norm.endpointKey });
+    const compatKey = `compat:${norm.endpointKey}|${values.model}`;
     return {
-      fetch: (url, init) => folium.net.fetch(url, init),
-      baseUrl,
-      apiKey,
+      fetch: credentials.createBoundFetch(norm, auth),
+      baseUrl: norm.requestBaseUrl,
+      apiKey: auth.apiKey,
+      boundEndpointKey: auth.boundEndpointKey,
+      authMode: auth.authMode,
       model: values.model,
       temperature: values.temperature,
       thinkingFields: THINKING_OFF[method] ?? {},
       compatKey,
-      compat: await store.getCompat(compatKey),
+      compat: values.model ? await store.getCompat(compatKey) : {},
     };
   };
 
@@ -4829,6 +5462,12 @@ const createDirector = ({
       return;
     }
     if (!current || busy) return;
+    const authPreflight = await credentials.inspectEndpoint(baseUrlFor(values));
+    if (!authPreflight.readyForAuto || !values.model) {
+      next = null;
+      emit();
+      return;
+    }
     const song = nextSong();
     const key = songKeyOf(song);
     if (!song || key === current.key) {
@@ -4932,6 +5571,8 @@ const createDirector = ({
     const target = current;
 
     const thinkingTask = (async () => {
+      // Fail-fast on unconfigured / unconfirmed / insecure endpoint BEFORE waiting for lyrics or calling omni!
+      await endpoint();
       const { song, key } = target;
       const entry = (await store.getSong(key)) ?? {};
       let lines = [];
@@ -4974,7 +5615,7 @@ const createDirector = ({
       .catch((error) => {
         if (error?.name === 'AbortError' || error?.aborted || gen !== generation) return;
         log?.warn?.('决策失败', { message: String(error?.message ?? error) });
-        setPhase(target, ['no-key', 'no-config'].includes(error?.code) ? error.code : 'error', String(error?.message ?? error));
+        setPhase(target, SETUP_PAUSE_PHASES.includes(error?.code) ? error.code : 'error', String(error?.message ?? error));
       });
   };
 
@@ -5389,6 +6030,50 @@ const createDirector = ({
     clearTimeout(settleTimer);
   };
 
+  const refreshAuthAndReact = async () => {
+    if (disposed) return null;
+    const rawBaseUrl = baseUrlFor(settings());
+    const info = await credentials.inspectEndpoint(rawBaseUrl);
+    const nextEpKey = info.endpointKey ?? `invalid:${rawBaseUrl}`;
+
+    if (lastObservedEndpointKey !== null && nextEpKey !== lastObservedEndpointKey) {
+      decideAbort?.abort();
+      prepareAbort?.abort();
+      prepareAbort = null;
+      manualTuneAbort?.abort();
+      manualTuneEpoch += 1;
+      clearTimeout(prepareTimer);
+      next = null;
+    }
+    lastObservedEndpointKey = nextEpKey;
+
+    if (!info.readyForAuto) {
+      clearTimeout(prepareTimer);
+      prepareAbort?.abort();
+      prepareAbort = null;
+      next = null;
+      if (current && (!current.decision || SETUP_PAUSE_PHASES.includes(current.phase))) {
+        setPhase(current, info.code, info.message);
+      } else {
+        emit();
+      }
+      return info;
+    }
+
+    maybeBackgroundDescribeMods();
+    if (current && SETUP_PAUSE_PHASES.includes(current.phase) && !busy) {
+      if (settings().autoDecide) {
+        await runDecision(generation, {});
+      } else {
+        setPhase(current, 'idle', '接口与密钥已就绪');
+      }
+    } else {
+      prepareNext();
+      emit();
+    }
+    return info;
+  };
+
   return {
     modeCatalog: catalog,
     audioProbe: probe,
@@ -5398,6 +6083,10 @@ const createDirector = ({
       return () => renderListeners.delete(fn);
     },
     start: async () => {
+      await credentials.init();
+      const initialRawBase = baseUrlFor(settings());
+      const initialInfo = await credentials.inspectEndpoint(initialRawBase);
+      lastObservedEndpointKey = initialInfo.endpointKey ?? `invalid:${initialRawBase}`;
       totals = await store.getStats();
       recentModes = await store.getRecentModes();
       if (typeof store.getLastRecentSong === 'function') {
@@ -5411,7 +6100,7 @@ const createDirector = ({
       const lines = folium.lyrics.getLines();
       const { song } = folium.playback.getState();
       if (song && lines.length > 0) lastLyrics = { key: songKeyOf(song), lines };
-      maybeBackgroundDescribeMods();
+      if (initialInfo.readyForAuto) maybeBackgroundDescribeMods();
       await onSong(song);
     },
     stop,
@@ -5422,23 +6111,47 @@ const createDirector = ({
     onModeChanged,
     onAnimationIntensityChanged,
     onQueueChanged: () => prepareNext(),
-    onSetupChanged: () => {
-      maybeBackgroundDescribeMods();
-      if (['no-key', 'no-config'].includes(current?.phase) && !busy) runDecision(generation, {});
+    onSetupChanged: () => refreshAuthAndReact().catch((error) => log?.warn?.('设置刷新出错', { message: String(error?.message ?? error) })),
+    onSecretChanged: () => (async () => {
+      const changed = await credentials.onExternalSecretChanged(baseUrlFor(settings()));
+      if (changed) await refreshAuthAndReact();
+    })().catch((error) => log?.warn?.('密钥刷新出错', { message: String(error?.message ?? error) })),
+    saveEndpointApiKey: async (newKey) => {
+      await credentials.saveKeyForEndpoint(baseUrlFor(settings()), newKey);
+      await refreshAuthAndReact();
+      return '密钥已加密保存并绑定到当前服务地址';
+    },
+    confirmLegacyKeyForCurrentEndpoint: async () => {
+      await credentials.confirmLegacyKeyForEndpoint(baseUrlFor(settings()));
+      await refreshAuthAndReact();
+      return '已确认旧密钥归属当前服务地址，自动决策已恢复';
+    },
+    confirmKeylessLocalEndpoint: async () => {
+      await credentials.confirmKeylessLocalEndpoint(baseUrlFor(settings()));
+      await refreshAuthAndReact();
+      return '已启用本机无密钥模式（不会携带任何旧密钥），自动决策已恢复';
+    },
+    clearUnboundKey: async () => {
+      await credentials.clearUnboundKey(baseUrlFor(settings()));
+      await refreshAuthAndReact();
+      return '已清空待确认的旧密钥';
     },
     testConnection: async () => {
-      const config = await endpoint().catch((error) => {
-        if (error?.code === 'no-config' && !settings().model && baseUrlFor(settings())) return null;
-        throw error;
-      });
-      const values = settings();
-      const report = await testConnection(config ?? {
-        fetch: (url, init) => folium.net.fetch(url, init),
-        baseUrl: baseUrlFor(values),
-        apiKey: (await folium.secrets.get('apiKey')) ?? '',
-        model: '',
-      });
-      if (config && report.chat) await rememberCompat(config, report.chat.compat);
+      let config;
+      try {
+        config = await endpoint({ allowEmptyModel: true, forManualTest: true });
+      } catch (error) {
+        const msg = String(error?.message ?? error);
+        return {
+          models: null,
+          modelsError: msg,
+          modelListed: null,
+          chat: null,
+          chatError: settings().model ? msg : null,
+        };
+      }
+      const report = await testConnection(config);
+      if (config.model && report.chat) await rememberCompat(config, report.chat.compat);
       return report;
     },
     decideNow,
@@ -5488,6 +6201,7 @@ const createDirector = ({
         beat: host.beatMode(),
         intensity: host.getAnimationIntensity(),
         intensitySupported: host.capabilities().animationIntensity,
+        auth: credentials.getCachedStatus(),
         casting,
         modes,
       };
@@ -5505,7 +6219,7 @@ return { createEvaluator };
 
 // ---- src/panel.mjs
 const __panel = (() => {
-// Player panel tab ("舞台总控") — v2.0.0 plain-language UI & Casting Room.
+// Player panel tab ("舞台总控") — v2.0.1 plain-language UI & Casting Room.
 //   - Zero-drop click architecture: completely eliminates `ctx.every(1000)` polling;
 //     driven by `director.onRender` + `computeRenderSignature` diffing + module-level
 //     shared light poller active only during transient phases + pointer-hold deferral
@@ -5564,6 +6278,9 @@ const PHASES = {
   user: '你已手动切换',
   'no-key': '缺少密钥',
   'no-config': '还没设置好',
+  'auth-pending': '待确认密钥',
+  'insecure-url': '地址不安全',
+  'invalid-url': '地址格式有误',
   'waiting-prepare': '提前准备中',
   fetching: '取歌词中',
   ready: '已准备好',
@@ -5746,8 +6463,8 @@ const CSS = `
   .ad .cast-item .seg button.active.is-ban { background: color-mix(in srgb, #ef4444 20%, transparent); }
   .ad .cast-note-preview { font-size: 11.5px; opacity: 0.64; margin-top: 3px; overflow-wrap: anywhere; }
   .ad .cast-note { margin-top: 6px; display: flex; flex-direction: column; gap: 6px; }
-  .ad .cast-note .row input[type="text"] { flex: 1; min-width: 0; }
-  .ad input[type="text"], .ad select { font: inherit; font-size: 12px; padding: 4px 8px; border-radius: 5px;
+  .ad .cast-note .row input[type="text"], .ad .auth-card .row input[type="password"] { flex: 1; min-width: 0; }
+  .ad input[type="text"], .ad input[type="password"], .ad select { font: inherit; font-size: 12px; padding: 4px 8px; border-radius: 5px;
     border: 1px solid color-mix(in srgb, currentColor 26%, transparent); background: transparent; color: inherit; }
   @media (prefers-reduced-motion: reduce) { .ad button { transition: none; } }
 `;
@@ -5773,6 +6490,7 @@ const mountPanel = (container, ctx, arg3, arg4 = null) => {
 
   const style = el('style', CSS);
   const root = el('div', '', 'ad');
+  const authBox = el('div');
   const view = el('div');
   const actions = el('div', '', 'actions-wrap');
   const result = el('div', '', 'muted');
@@ -5784,7 +6502,7 @@ const mountPanel = (container, ctx, arg3, arg4 = null) => {
   const tasteBox = el('div');
   const evalBox = el('div');
 
-  root.append(view, actions, result, testOut, castingDetails, tasteBox, evalBox);
+  root.append(authBox, view, actions, result, testOut, castingDetails, tasteBox, evalBox);
   container.append(style, root);
 
   let disposed = false;
@@ -5792,18 +6510,23 @@ const mountPanel = (container, ctx, arg3, arg4 = null) => {
   let pointerGuardTimer = null;
   let releaseFlushTimer = null;
   let focusOutTimer = null;
+  let authFocusOutTimer = null;
   let deferredRender = false;
   let lastSignature = '';
+  let lastAuthSignature = '';
   let lastCastingSignature = '';
   let expandedNoteModeId = null;
 
   const EDITABLE_CASTING_TAGS = new Set(['INPUT', 'TEXTAREA', 'SELECT']);
   const getActiveElement = () => container?.getRootNode?.()?.activeElement ?? doc?.activeElement ?? null;
-  const isEditingCastingInput = () => {
+  const isEditingInputIn = (box) => {
     const activeEl = getActiveElement();
     const tag = String(activeEl?.tagName ?? '').toUpperCase();
-    return Boolean(activeEl && EDITABLE_CASTING_TAGS.has(tag) && castingBody.contains?.(activeEl));
+    return Boolean(activeEl && EDITABLE_CASTING_TAGS.has(tag) && box.contains?.(activeEl));
   };
+  const isEditingCastingInput = () => isEditingInputIn(castingBody);
+  const isEditingAuthInput = () => isEditingInputIn(authBox);
+  const computeAuthSignature = (state) => JSON.stringify(state?.auth ?? null);
   const computeCastingSignature = (state) => JSON.stringify({
     dm: Boolean(state?.describingMods),
     cs: state?.casting,
@@ -6017,6 +6740,77 @@ const mountPanel = (container, ctx, arg3, arg4 = null) => {
     evalOut.textContent = lines.filter(Boolean).join('\n');
   };
 
+  const renderAuthGuard = (state) => {
+    authBox.replaceChildren();
+    const auth = state?.auth;
+    if (!auth || auth.readyForAuto || auth.status === 'no-config') return;
+
+    if (auth.status === 'insecure-url' || auth.status === 'invalid-url') {
+      const card = el('div', '', 'guide auth-card');
+      card.append(
+        el('div', auth.message || '当前接口地址未通过安全校验，已暂停请求。', 'err'),
+      );
+      authBox.append(card);
+      return;
+    }
+
+    if (auth.status === 'auth-pending' || auth.status === 'no-key') {
+      const card = el('div', '', 'guide auth-card');
+      let titleText;
+      if (auth.isLoopback) {
+        titleText = '已切换到本机服务地址：已暂停自动请求与预取（旧密钥绝不发往本机服务）。';
+      } else if (auth.hasLegacyKey) {
+        titleText = '升级或切换地址后旧密钥归属待确认：已暂停自动请求与预取，请确认或重新填写密钥后恢复。';
+      } else if (auth.status === 'auth-pending') {
+        titleText = '服务地址已变更：当前地址尚未绑定密钥，已暂停自动请求与预取。';
+      } else {
+        titleText = '当前服务地址尚未绑定 API 密钥：';
+      }
+      card.append(el('div', titleText, auth.status === 'auth-pending' ? 'warn' : ''));
+      if (auth.endpointKey) {
+        card.append(el('div', `目标地址：${auth.endpointKey}`, 'muted'));
+      }
+
+      if (auth.isLoopback && typeof director.confirmKeylessLocalEndpoint === 'function') {
+        const localRow = el('div', '', 'row');
+        localRow.append(
+          button('确认本机无密钥模式', () => director.confirmKeylessLocalEndpoint(), 'btn-primary'),
+        );
+        if (auth.hasLegacyKey && typeof director.clearUnboundKey === 'function') {
+          localRow.append(button('清空旧密钥', () => director.clearUnboundKey(), 'btn-sub'));
+        }
+        card.append(localRow);
+      }
+
+      if (typeof director.saveEndpointApiKey === 'function') {
+        const keyInput = el('input');
+        keyInput.type = 'password';
+        keyInput.setAttribute('placeholder', auth.isLoopback ? '若本机服务需密钥可单独填写' : '填写并绑定到此地址的新密钥');
+        const saveKeyBtn = button(auth.isLoopback ? '保存本机密钥' : '保存并绑定密钥', async () => {
+          const val = keyInput.value;
+          keyInput.value = '';
+          return director.saveEndpointApiKey(val);
+        }, auth.isLoopback ? '' : 'btn-primary');
+        const inputRow = el('div', '', 'row');
+        inputRow.append(keyInput, saveKeyBtn);
+        card.append(inputRow);
+      }
+
+      if (!auth.isLoopback && auth.hasLegacyKey && typeof director.confirmLegacyKeyForCurrentEndpoint === 'function') {
+        const legacyRow = el('div', '', 'row');
+        legacyRow.append(
+          button('确认旧密钥归属此地址', () => director.confirmLegacyKeyForCurrentEndpoint()),
+        );
+        if (typeof director.clearUnboundKey === 'function') {
+          legacyRow.append(button('清空旧密钥', () => director.clearUnboundKey(), 'btn-sub'));
+        }
+        card.append(legacyRow);
+      }
+
+      authBox.append(card);
+    }
+  };
+
   const flushRender = () => {
     if (disposed) return;
     if (pointerHeld) {
@@ -6033,6 +6827,7 @@ const mountPanel = (container, ctx, arg3, arg4 = null) => {
       tasteCount,
       evalDone: evalRun ? `${evalRun.running}:${evalRun.done}` : '',
     });
+    const authSig = computeAuthSignature(state);
     const castingSig = computeCastingSignature(state);
 
     const isTransient = TRANSIENT_PHASES.has(state.current?.phase)
@@ -6042,8 +6837,14 @@ const mountPanel = (container, ctx, arg3, arg4 = null) => {
     syncSharedPoller(flushRender, isTransient);
 
     const mainChanged = sig !== lastSignature;
+    const authChanged = authSig !== lastAuthSignature;
     const castingChanged = castingSig !== lastCastingSignature;
-    if (!mainChanged && !castingChanged) return;
+    if (!mainChanged && !authChanged && !castingChanged) return;
+
+    if (authChanged && !isEditingAuthInput()) {
+      lastAuthSignature = authSig;
+      renderAuthGuard(state);
+    }
 
     const { current, next, totals, beat, intensity, modes = [] } = state;
     const modeName = (id) => labelForMode(id, modes);
@@ -6084,7 +6885,10 @@ const mountPanel = (container, ctx, arg3, arg4 = null) => {
       view.append(statusRow);
 
       if (current.message) {
-        view.append(el('div', current.message, ['error', 'no-key', 'no-config'].includes(current.phase) ? 'err' : 'muted'));
+        const msgCls = ['error', 'no-key', 'no-config', 'insecure-url', 'invalid-url'].includes(current.phase)
+          ? 'err'
+          : (current.phase === 'auth-pending' ? 'warn' : 'muted');
+        view.append(el('div', current.message, msgCls));
       }
       if (current.thought) {
         view.append(el('div', '⚠ 这个模型在“思考”，更贵也更慢：到设置里换一种“关闭思考”的方式，或换个模型', 'warn'));
@@ -6258,6 +7062,18 @@ const mountPanel = (container, ctx, arg3, arg4 = null) => {
     }
   };
 
+  authBox.addEventListener('focusout', () => {
+    if (authFocusOutTimer) clearTimeout(authFocusOutTimer);
+    authFocusOutTimer = setTimeout(() => {
+      authFocusOutTimer = null;
+      if (disposed) return;
+      if (!isEditingAuthInput()) {
+        flushRender();
+      }
+    }, 0);
+    authFocusOutTimer.unref?.();
+  });
+
   castingBody.addEventListener('focusout', () => {
     if (focusOutTimer) clearTimeout(focusOutTimer);
     focusOutTimer = setTimeout(() => {
@@ -6324,6 +7140,10 @@ const mountPanel = (container, ctx, arg3, arg4 = null) => {
       clearTimeout(focusOutTimer);
       focusOutTimer = null;
     }
+    if (authFocusOutTimer) {
+      clearTimeout(authFocusOutTimer);
+      authFocusOutTimer = null;
+    }
     unsubDirector?.();
   };
   ctx?.onDispose?.(cleanup);
@@ -6356,13 +7176,13 @@ const SETTINGS = [
     description: T('任何兼容 OpenAI 接口的服务都能用；列表里没有的选“自定义”并填接口地址', 'Any OpenAI-compatible API works; pick "custom" for others'),
     defaultValue: 'custom', options: PROVIDER_OPTIONS },
   { key: 'baseUrl', type: 'text', group: T('接口', 'API'), label: T('接口地址', 'API base URL'),
-    description: T('选了服务商可以留空；填了就以这里为准。例如 https://api.example.com/v1', 'Leave empty to use the provider preset'),
+    description: T('选了服务商可以留空；填了就以这里为准。仅支持 https:// 或本机回环 http://localhost / 127.0.0.1 / [::1]', 'Leave empty to use preset; HTTPS or local loopback HTTP only'),
     defaultValue: '', placeholder: 'https://api.example.com/v1' },
   { key: 'model', type: 'text', group: T('接口', 'API'), label: T('模型', 'Model'),
     description: T('填服务商给的模型名；不确定就先点面板里的“测试连接”看可用列表。推荐便宜、快、不带思考的模型', 'The model id from your provider; "Test connection" lists them'),
     defaultValue: '', placeholder: 'gpt-4o-mini / deepseek-chat / qwen-plus …' },
   { key: 'apiKey', type: 'secret', group: T('接口', 'API'), label: T('API 密钥', 'API key'),
-    description: T('由 Folia 加密保存。本机模型（Ollama、LM Studio）可以不填', 'Stored encrypted by Folia; not needed for local servers') },
+    description: T('由 Folia 加密保存，并按规范化接口地址独立绑定（切换服务商或切到本机服务时旧密钥绝不外发）。本机 Ollama / LM Studio 可留空', 'Encrypted by Folia and bound per normalized endpoint; never sent to other endpoints or local servers') },
   { key: 'thinking', type: 'select', group: T('接口', 'API'), label: T('关闭“思考”', 'Turn reasoning off'),
     description: T('很多模型默认先“思考”，费用翻 2–3 倍、耗时 20–60 秒，这个任务用不上。“自动”按服务商选择关闭方式；面板提示“模型在思考”时再手动换一种', 'Reasoning costs 2-3x and is not needed here'),
     defaultValue: 'auto', options: [
@@ -6466,11 +7286,10 @@ export default async function activate(folium) {
   folium.events.on('playback.loopModeChanged', () => director.onQueueChanged());
 
   folium.secrets.subscribe((key) => {
-    if (key === 'apiKey') director.onSetupChanged();
+    if (key === 'apiKey') director.onSecretChanged();
   });
   section.settings.onChange(() => {
     director.onSetupChanged();
-    director.onQueueChanged();
     syncEvalCommand();
   });
 
